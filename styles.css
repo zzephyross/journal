@@ -336,6 +336,8 @@ body.covered::after { content: ''; position: fixed; inset: 0; z-index: 50; backg
 }
 .map-count { margin: 0 4px 10px; }
 .map-open { padding: 8px 16px; font-size: 15px; }
+a.map-open { display: inline-block; text-decoration: none; }
+.street-note { margin-top: 0; }
 .map-actions { flex-shrink: 0; }
 
 /* ---------- On this day ---------- */

@@ -672,7 +672,7 @@ function renderEntry(id) {
       ${e.tags.length ? `<div class="tags">${e.tags.map(t =>
         `<button class="tag" data-action="tag" data-tag="${esc(t)}">#${esc(t)}</button>`).join('')}</div>` : ''}
     </article>
-    ${entryPlace(e)}${placeLine(e)}${mapButton(e)}${videoLine(e)}
+    ${entryPlace(e)}${placeLine(e)}${mapButton(e)}${streetMapLine(e)}${videoLine(e)}
     <p class="section-foot">${wordCount(e.title + ' ' + e.text)} words${e.updated && e.updated !== e.created
       ? ` · edited ${fmt(e.updated, { day: 'numeric', month: 'short', year: 'numeric' })}` : ''}</p>
     <button class="danger-btn" data-action="deleteEntry" data-id="${esc(e.id)}">Delete entry</button>`;
@@ -691,6 +691,9 @@ function mapButton(e) {
   return e.place || placedPhotos(e).length
     ? `<button class="tb map-open" data-action="showOnMap" data-id="${esc(e.id)}">Show on my map</button>` : '';
 }
+function streetMapLine(e) {
+  return e.place ? `${streetMapLink(e.place, 'tb map-open')}<p class="section-foot street-note">${STREET_MAP_NOTE}</p>` : '';
+}
 function videoLine(e) {
   if (!e.videos.length) return '';
   const length = s => `${Math.floor(s / 60)}:${pad(Math.round(s) % 60)}`;
@@ -707,6 +710,13 @@ function placeLine(e) {
 const formatPlace = ({ lat, lon }) =>
   `${Math.abs(lat).toFixed(4)}° ${lat < 0 ? 'S' : 'N'}, ${Math.abs(lon).toFixed(4)}° ${lon < 0 ? 'W' : 'E'}`;
 
+// Opens one place on openstreetmap.org, with streets. Nothing is sent before the link is tapped.
+const STREET_MAP_NOTE = '“Show streets” sends this one place to OpenStreetMap.';
+function streetMapLink({ lat, lon }, look) {
+  const at = [lat, lon].map(n => Number(n).toFixed(5)); // about one metre
+  return `<a class="${look}" href="https://www.openstreetmap.org/?mlat=${at[0]}&amp;mlon=${at[1]}#map=17/${at[0]}/${at[1]}" target="_blank" rel="noopener noreferrer">Show streets</a>`;
+}
+
 // Where and when a photo was taken, shown below the opened photo.
 function photoCaption(id) {
   const e = entries.find(x => x.photos.includes(id));
@@ -717,8 +727,8 @@ function photoCaption(id) {
   return `<div class="caption">
     ${taken ? `<div>${taken}</div>` : ''}
     <div>${placed ? `📍 <span id="caption-place">${formatPlace(info)}</span>` : 'No location saved'}</div>
-    ${placed ? `<a class="map-link" href="https://maps.apple.com/?ll=${info.lat},${info.lon}&q=Photo" target="_blank" rel="noopener noreferrer">Show in Apple Maps</a>
-      <small>This sends the place to Apple.</small>` : ''}
+    ${placed ? `${streetMapLink(info, 'map-link')}
+      <small>${STREET_MAP_NOTE}</small>` : ''}
     ${e ? `<button class="map-link" data-action="setPhotoPlace" data-id="${esc(e.id)}" data-place="${esc(id)}">${placed ? 'Change location' : 'Add location'}</button>` : ''}
   </div>`;
 }

@@ -1,14 +1,14 @@
 // Offline support: keeps a copy of the app on the phone so it opens without internet.
 // Raise the version number (here AND the ?v= in index.html) after changing any file.
 // Your journal entries are NOT in here – they live in the browser's database on your phone.
-const CACHE = 'journal-v11';
+const CACHE = 'journal-v12';
 const FILES = [
   './',
   'index.html',
-  'styles.css?v=11',
-  'app.js?v=11',
-  'map.js?v=11',
-  'place.js?v=11',
+  'styles.css?v=12',
+  'app.js?v=12',
+  'map.js?v=12',
+  'place.js?v=12',
   'map-data.json?v=1',
   'manifest.webmanifest',
   'icons/icon-180.png',

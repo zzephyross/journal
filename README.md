@@ -6,4 +6,4 @@ Backups are files you save yourself, locked with the same password: a small text
 
 After changing a file, raise `?v=` in index.html and `CACHE` + `FILES` in sw.js.
 
-The map works without a map service: `map-data.json` holds borders from Natural Earth (public domain) and towns from GeoNames (CC BY 4.0), made with `tools/make-map-data.py`.
+The map works without a map service: `map-data.json` holds borders from Natural Earth (public domain) and towns from GeoNames (CC BY 4.0), made with `tools/make-map-data.py`. "Show streets" opens a single place on openstreetmap.org, only when it is tapped.
