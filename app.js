@@ -482,7 +482,24 @@ function placeLine(e) {
   const n = placedPhotos(e).length;
   if (!n) return '';
   const text = e.photos.length === 1 ? 'Location saved with this photo' : `Location saved for ${n} of ${e.photos.length} photos`;
-  return `<p class="section-foot">📍 ${text}</p>`;
+  return `<p class="section-foot">📍 ${text}. Tap a photo to see where it was taken.</p>`;
+}
+const formatPlace = ({ lat, lon }) =>
+  `${Math.abs(lat).toFixed(4)}° ${lat < 0 ? 'S' : 'N'}, ${Math.abs(lon).toFixed(4)}° ${lon < 0 ? 'W' : 'E'}`;
+
+// Where and when a photo was taken, shown below the opened photo.
+function photoCaption(id) {
+  const e = entries.find(x => x.photos.includes(id));
+  const info = (e && e.photoInfo[id]) || {};
+  const placed = 'lat' in info;
+  // The time is shown as it was at the place of the photo, so the time zone is left out.
+  const taken = info.taken ? fmt(info.taken.slice(0, 19), { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+  return `<div class="caption">
+    ${taken ? `<div>${taken}</div>` : ''}
+    <div>${placed ? `📍 ${formatPlace(info)}` : 'No location saved'}</div>
+    ${placed ? `<a class="map-link" href="https://maps.apple.com/?ll=${info.lat},${info.lon}&q=Photo" target="_blank" rel="noopener noreferrer">Show in Apple Maps</a>
+      <small>This sends the place to Apple.</small>` : ''}
+  </div>`;
 }
 
 async function deleteEntry(id) {
@@ -609,8 +626,10 @@ function renderEditor(id, dayParam, draftKey) {
       <input class="ed-title" id="ed-title" placeholder="Title (optional)" value="${esc(editor.title)}">
       <textarea id="ed-text" placeholder="${esc(PROMPTS[0])}">${esc(editor.text)}</textarea>
       <div class="ed-photos" id="ed-photos"></div>
-      <p class="ed-place" id="ed-place" hidden>Photos without 📍 have no location. To include it, tap Options in the
-        photo picker and turn on Location.</p>
+      <div class="ed-place" id="ed-place" hidden>
+        <button type="button" data-action="placeHere">📍 Use my current location</button>
+        For photos you have just taken here. For photos from your library, tap Options in the photo picker and turn on Location.
+      </div>
       <div class="ed-tools">
         <label>📷 Add photos<input type="file" id="ed-file" accept="image/*" multiple hidden></label>
         <button type="button" data-action="prompt">💡 Give me an idea</button>
@@ -689,6 +708,36 @@ async function storePhotos(ed, files) {
     if (live === editor) renderEditorPhotos();
   }
   if (failed) alert(failed > 1 ? `${failed} photos could not be added.` : 'A photo could not be added.');
+}
+
+// Photos taken directly in the app come without a location, so the phone's own position can be used.
+async function placeHere(button) {
+  const ed = editor;
+  if (!navigator.geolocation) { alert('This device cannot tell its location.'); return; }
+  button.disabled = true;
+  button.textContent = 'Finding your location…';
+  try {
+    const pos = await new Promise((resolve, reject) =>
+      navigator.geolocation.getCurrentPosition(resolve, reject, { enableHighAccuracy: true, timeout: 20000, maximumAge: 60000 }));
+    const lat = +pos.coords.latitude.toFixed(6), lon = +pos.coords.longitude.toFixed(6);
+    if (editor !== ed || ed.saving) return; // the editor was left in the meantime
+    if (!validPlace(lat, lon)) throw new Error('no position');
+    for (const p of ed.photos) {
+      if (ed.added.has(p) && !('lat' in (ed.photoInfo[p] || {}))) ed.photoInfo[p] = { ...ed.photoInfo[p], lat, lon };
+    }
+    ed.dirty = true;
+    saveDraft(ed);
+    renderEditorPhotos();
+    toast('Location added');
+  } catch (e) {
+    if (editor !== ed) return;
+    alert(e && e.code === 1
+      ? 'The app may not use your location. On the iPhone you can allow it in Settings → Privacy & Security → Location Services → Safari Websites.'
+      : 'Your location could not be found. Please try again.');
+  } finally {
+    button.disabled = false;
+    button.textContent = '📍 Use my current location';
+  }
 }
 
 async function removePhoto(pid) {
@@ -912,6 +961,7 @@ function closeSheet() {
   overlay.innerHTML = '';
 }
 overlay.addEventListener('click', ev => {
+  if (ev.target.closest('.caption')) return; // the map link and the text stay usable
   if (ev.target === overlay || overlay.classList.contains('viewer')) closeSheet();
 });
 
@@ -1101,6 +1151,7 @@ const actions = {
   cancelEdit,
   deleteEntry: el => deleteEntry(el.dataset.id),
   removePhoto: el => removePhoto(el.dataset.id),
+  placeHere,
   mood(el) {
     readEditor();
     const v = Number(el.dataset.mood);
@@ -1145,7 +1196,7 @@ const actions = {
   viewPhoto(el) {
     if (!el.src) return;
     overlay.className = 'open viewer';
-    overlay.innerHTML = `<img src="${el.src}" alt="">`;
+    overlay.innerHTML = `<button class="viewer-close" aria-label="Close">✕</button><img src="${el.src}" alt="">${photoCaption(el.dataset.photo)}`;
   },
 };
 
