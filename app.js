@@ -304,6 +304,27 @@ const validPlace = (lat, lon) => Number.isFinite(lat) && Number.isFinite(lon)
   && Math.abs(lat) <= 90 && Math.abs(lon) <= 180 && !(lat === 0 && lon === 0);
 const placedPhotos = e => e.photos.filter(p => e.photoInfo[p] && 'lat' in e.photoInfo[p]);
 
+// The place of the whole entry (from Day One): position and names.
+function cleanPlace(p) {
+  if (!p || !validPlace(p.lat, p.lon)) return null;
+  const out = { lat: p.lat, lon: p.lon };
+  for (const k of ['name', 'city', 'region', 'country']) if (typeof p[k] === 'string' && p[k]) out[k] = p[k].slice(0, 200);
+  return out;
+}
+// Videos are not stored in Journal yet, only which ones belong to the entry.
+function cleanVideos(list) {
+  return (Array.isArray(list) ? list : []).filter(v => v && typeof v.file === 'string').map(v => ({
+    file: v.file.slice(0, 200), seconds: Number.isFinite(v.seconds) ? v.seconds : 0,
+    ...(validPlace(v.lat, v.lon) ? { lat: v.lat, lon: v.lon } : {}),
+  }));
+}
+// Where an imported entry comes from: its original time and time zone, and when it was imported.
+function cleanOrigin(o) {
+  if (!o || o.from !== 'dayone') return null;
+  const text = v => (typeof v === 'string' ? v.slice(0, 60) : '');
+  return { from: 'dayone', date: text(o.date), zone: text(o.zone), imported: text(o.imported) };
+}
+
 function normalize(e) {
   const photos = Array.isArray(e.photos) ? e.photos : [];
   return {
@@ -311,6 +332,7 @@ function normalize(e) {
     mood: e.mood || null, tags: Array.isArray(e.tags) ? e.tags : [],
     photos, photoInfo: cleanPhotoInfo(e.photoInfo, photos),
     created: e.created || e.date, updated: e.updated || e.date,
+    place: cleanPlace(e.place), videos: cleanVideos(e.videos), origin: cleanOrigin(e.origin),
   };
 }
 // Read the entries again in case another window changed them. Tells whether anything is different.
@@ -506,7 +528,8 @@ function matches(e, q) {
 // Entries written or edited after the last backup.
 function changedSinceBackup() {
   const last = storageGet(LAST_BACKUP_KEY);
-  return last ? entries.filter(e => new Date(e.updated) > new Date(last)).length : entries.length;
+  return last ? entries.filter(e => new Date(e.updated) > new Date(last)
+    || (e.origin && new Date(e.origin.imported) > new Date(last))).length : entries.length;
 }
 
 function backupBanner() {
@@ -614,11 +637,24 @@ function renderEntry(id) {
       ${e.tags.length ? `<div class="tags">${e.tags.map(t =>
         `<button class="tag" data-action="tag" data-tag="${esc(t)}">#${esc(t)}</button>`).join('')}</div>` : ''}
     </article>
-    ${placeLine(e)}
+    ${entryPlace(e)}${placeLine(e)}${videoLine(e)}
     <p class="section-foot">${wordCount(e.title + ' ' + e.text)} words${e.updated && e.updated !== e.created
       ? ` · edited ${fmt(e.updated, { day: 'numeric', month: 'short', year: 'numeric' })}` : ''}</p>
     <button class="danger-btn" data-action="deleteEntry" data-id="${esc(e.id)}">Delete entry</button>`;
   hydratePhotos();
+}
+
+function entryPlace(e) {
+  const p = e.place;
+  if (!p) return '';
+  const names = [...new Set([p.name, p.city, p.country].filter(Boolean))];
+  return `<p class="section-foot">📍 ${esc(names.join(', ') || formatPlace(p))}</p>`;
+}
+function videoLine(e) {
+  if (!e.videos.length) return '';
+  const length = s => `${Math.floor(s / 60)}:${pad(Math.round(s) % 60)}`;
+  return `<p class="section-foot">🎬 ${plural(e.videos.length, 'video', 'videos')} (${e.videos.map(v => length(v.seconds)).join(', ')}).
+    Videos are not in Journal yet. Please keep your Day One files.</p>`;
 }
 
 // For now only whether the place is known; the map comes later.
@@ -943,7 +979,9 @@ async function saveEntry() {
     let date = new Date(ed.date);
     if (isNaN(date)) date = new Date(ed.startDate); // date field was cleared: keep the day it was opened with
     const now = new Date().toISOString();
+    const { place, videos, origin } = entries.find(x => x.id === ed.id) || {}; // not editable here
     const entry = normalize({
+      place, videos, origin,
       id: ed.id, date: date.toISOString(), title: ed.title.trim(), text: ed.text.replace(/\s+$/, ''),
       mood: ed.mood, tags: parseTags(ed.tags), photos: ed.photos, photoInfo: ed.photoInfo,
       created: ed.created || now, updated: now,
@@ -1084,6 +1122,13 @@ async function renderSettings() {
       ? 'They are locked with your journal password.' : 'Without a password, anyone who gets the files can read them.'}
       Restoring never removes entries, and the newer version of an entry is kept.</p>
 
+    <div class="section-head">Import</div>
+    <div class="card">
+      <label class="row action">📥 Import from Day One<input type="file" id="dayone-file" accept=".zip,application/zip" multiple hidden></label>
+    </div>
+    <p class="section-foot">Choose the JSON export files (.zip) from Day One, best on a computer. Nothing is uploaded, and your files are not changed.
+      Entries that are already here are not imported twice.</p>
+
     <div class="section-head">Protection</div>
     <div class="card">${session ? `
       <button class="row action" data-action="lock">🔒 Lock now</button>
@@ -1104,6 +1149,11 @@ async function renderSettings() {
     const files = [...ev.target.files];
     ev.target.value = '';
     if (files.length) whileBusy(restoreFiles)(files);
+  });
+  $('#dayone-file').addEventListener('change', ev => {
+    const files = [...ev.target.files];
+    ev.target.value = '';
+    if (files.length) whileBusy(importDayOne)(files);
   });
 }
 
@@ -1639,6 +1689,211 @@ async function restoreBackup(file) {
     closeSheet();
     alert('Nothing was restored because of an error: ' + (e && e.message ? e.message : e));
   }
+}
+
+// ---------------------------------------------------------------------
+// Import from Day One (JSON export, .zip)
+// ---------------------------------------------------------------------
+
+// Reads a ZIP file piece by piece, so files of several gigabytes are fine.
+async function openZip(file) {
+  const look = async (from, length) => new DataView(await file.slice(from, from + length).arrayBuffer());
+  const big = (v, o) => v.getUint32(o, true) + v.getUint32(o + 4, true) * 2 ** 32;
+  const tailStart = Math.max(0, file.size - 66000);
+  const tail = await look(tailStart, file.size - tailStart);
+  let end = tail.byteLength - 22;
+  while (end >= 0 && tail.getUint32(end, true) !== 0x06054b50) end--;
+  if (end < 0) throw new Error('This is not a complete ZIP file.');
+  let count = tail.getUint16(end + 10, true), size = tail.getUint32(end + 12, true), start = tail.getUint32(end + 16, true);
+  if (count === 0xffff || size === 0xffffffff || start === 0xffffffff) { // large file
+    const where = await look(tailStart + end - 20, 20);
+    if (where.getUint32(0, true) !== 0x07064b50) throw new Error('This ZIP file is damaged.');
+    const more = await look(big(where, 8), 56);
+    count = big(more, 32); size = big(more, 40); start = big(more, 48);
+  }
+  const dir = await look(start, size);
+  const items = new Map();
+  for (let i = 0, o = 0; i < count; i++) {
+    if (o + 46 > dir.byteLength || dir.getUint32(o, true) !== 0x02014b50) throw new Error('This ZIP file is damaged.');
+    const nameLength = dir.getUint16(o + 28, true), extraLength = dir.getUint16(o + 30, true);
+    const item = { method: dir.getUint16(o + 10, true), crc: dir.getUint32(o + 16, true),
+      packed: dir.getUint32(o + 20, true), size: dir.getUint32(o + 24, true), at: dir.getUint32(o + 42, true) };
+    const name = new TextDecoder().decode(new Uint8Array(dir.buffer, o + 46, nameLength));
+    for (let x = o + 46 + nameLength, stop = x + extraLength; x + 4 <= stop; x += 4 + dir.getUint16(x + 2, true)) {
+      if (dir.getUint16(x, true) !== 1) continue;
+      let n = x + 4; // only the values that did not fit above are listed here
+      for (const k of ['size', 'packed', 'at']) if (item[k] === 0xffffffff) { item[k] = big(dir, n); n += 8; }
+    }
+    items.set(name, item);
+    o += 46 + nameLength + extraLength + dir.getUint16(o + 32, true);
+  }
+  return {
+    names: [...items.keys()],
+    has: name => items.has(name),
+    async read(name) {
+      const item = items.get(name);
+      if (!item) throw new Error('not in the file');
+      const local = await look(item.at, 30);
+      if (local.getUint32(0, true) !== 0x04034b50) throw new Error('damaged');
+      const from = item.at + 30 + local.getUint16(26, true) + local.getUint16(28, true);
+      const packed = file.slice(from, from + item.packed);
+      let data;
+      if (item.method === 0) data = await packed.arrayBuffer();
+      else if (item.method === 8) data = await new Response(packed.stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer();
+      else throw new Error('unknown compression');
+      if (data.byteLength !== item.size || crc32(new Uint8Array(data)) !== item.crc) throw new Error('damaged');
+      return data;
+    },
+  };
+}
+const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, n) => {
+  for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1;
+  return n >>> 0;
+});
+function crc32(data) {
+  let c = 0xffffffff;
+  for (let i = 0; i < data.length; i++) c = CRC_TABLE[(c ^ data[i]) & 255] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+// The clock time at the place of writing, e.g. "2026-08-15T14:30:00".
+function clockTime(date, zone) {
+  const parts = {};
+  const options = { hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' };
+  let format;
+  try { format = new Intl.DateTimeFormat('en-GB', { ...options, timeZone: String(zone).replace(/\\/g, '') }); } catch (e) { format = new Intl.DateTimeFormat('en-GB', options); }
+  for (const p of format.formatToParts(new Date(date))) parts[p.type] = p.value;
+  return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}`;
+}
+
+// Day One writes Markdown. Journal shows plain text, so the signs are taken out.
+const MEDIA_MARK = /!\[[^\]]*\]\(dayone-moment:\/[^)]*\)/g;
+function dayOneText(source) {
+  let text = String(source || '').replace(/\r\n?/g, '\n').replace(MEDIA_MARK, '').trim();
+  let title = '';
+  const first = text.match(/^#{1,6} +(.+)(?:\n|$)/);
+  if (first) { title = first[1].trim(); text = text.slice(first[0].length); }
+  const plain = t => t.replace(/^#{1,6} +/gm, '').replace(/\\([\\`*_{}[\]()#+\-.!>~|])/g, '$1');
+  return { title: plain(title), text: plain(text).replace(/[ \t]+$/gm, '').replace(/\n{3,}/g, '\n\n').trim() };
+}
+
+function dayOneEntry(e, imported) {
+  const at = l => (l && validPlace(l.latitude, l.longitude) ? { lat: +l.latitude.toFixed(6), lon: +l.longitude.toFixed(6) } : null);
+  const list = v => (Array.isArray(v) ? v.filter(x => x && typeof x.identifier === 'string' && /^[0-9a-f]+$/i.test(x.md5)) : []);
+  // Photos in the order in which they appear in the text.
+  const order = (String(e.text || '').match(MEDIA_MARK) || []).map(m => m.toUpperCase());
+  const rank = p => { const i = order.findIndex(m => m.includes(p.identifier.toUpperCase())); return i < 0 ? order.length : i; };
+  const photos = list(e.photos).sort((a, b) => rank(a) - rank(b) || (a.orderInEntry || 0) - (b.orderInEntry || 0));
+  const sources = photos.map(p => ({ id: 'dayone-' + p.identifier, file: `photos/${p.md5}.${p.type}` }));
+  const photoInfo = {};
+  photos.forEach((p, i) => {
+    photoInfo[sources[i].id] = { ...at(p.location), ...(isNaN(new Date(p.date || NaN)) ? {} : { taken: clockTime(p.date, e.timeZone) }) };
+  });
+  const l = e.location;
+  return {
+    sources,
+    entry: normalize({
+      id: 'dayone-' + e.uuid,
+      // The day and time as they were at the place of writing, so the entry stays on its day.
+      date: new Date(clockTime(e.creationDate, e.timeZone)).toISOString(),
+      ...dayOneText(e.text), tags: (Array.isArray(e.tags) ? e.tags : []).map(String), photos: sources.map(s => s.id), photoInfo,
+      place: at(l) && { ...at(l), name: l.placeName, city: l.localityName, region: l.administrativeArea, country: l.country },
+      videos: list(e.videos).map(v => ({ file: `${v.md5}.${v.type || 'mov'}`, seconds: v.duration, ...at(v.location) })),
+      created: e.creationDate, updated: e.modifiedDate || e.creationDate,
+      origin: { from: 'dayone', date: e.creationDate, zone: String(e.timeZone || '').replace(/\\/g, ''), imported },
+    }),
+  };
+}
+
+async function importDayOne(files) {
+  const stop = text => { closeSheet(); alert(text); };
+  if (!('DecompressionStream' in window)) { stop('This browser is too old for the import. Please use a current version of Edge, Chrome, Firefox or Safari.'); return; }
+  openSheet('<h3>Reading your Day One files…</h3>');
+  const imported = new Date().toISOString();
+  const jobs = new Map();
+  for (const f of files) {
+    try {
+      const zip = await openZip(f);
+      let good = false;
+      for (const name of zip.names.filter(n => /^[^/]+\.json$/i.test(n))) {
+        const data = JSON.parse(new TextDecoder().decode(await zip.read(name)));
+        if (!data || !Array.isArray(data.entries)) continue;
+        good = true;
+        for (const e of data.entries) {
+          if (!e || typeof e.uuid !== 'string' || isNaN(new Date(e.creationDate || NaN))) throw new Error('an entry has no date');
+          const old = jobs.get(e.uuid);
+          const job = { ...dayOneEntry(e, imported), zip };
+          if (!old || job.entry.updated > old.entry.updated) jobs.set(e.uuid, job);
+        }
+      }
+      if (!good) throw new Error('no Day One entries found');
+    } catch (e) {
+      stop(`“${f.name}” could not be read: ${e && e.message ? e.message : e}\n\nNothing was imported. Please choose the JSON export from Day One (.zip).`);
+      return;
+    }
+  }
+
+  await refreshEntries();
+  const here = new Map(entries.map(e => [e.id, e]));
+  const have = new Set(await DB.keys('photos'));
+  // Entries with nothing in them (no text, tags, photos or videos) are left out.
+  const list = [...jobs.values()].filter(({ entry: e }) => e.title || e.text || e.tags.length || e.photos.length || e.videos.length);
+  const empty = jobs.size - list.length;
+  const fresh = list.filter(j => !here.has(j.entry.id));
+  // For entries that are already here, only photos that are missing are added.
+  const work = list.map(j => {
+    const now = here.get(j.entry.id);
+    return { ...j, fresh: !now, sources: j.sources.filter(s => !have.has(s.id) && (!now || now.photos.includes(s.id))) };
+  }).filter(j => j.fresh || j.sources.length);
+  const total = work.reduce((n, j) => n + j.sources.length, 0);
+  const videos = fresh.reduce((n, j) => n + j.entry.videos.length, 0);
+  if (!work.length) { stop(`All ${list.length} entries in these files are already here.${empty ? ` Empty entries left out: ${empty}.` : ''}`); return; }
+  closeSheet();
+  if (!confirm(`Your Day One files have ${jobs.size} entries.\n\n${empty ? `Empty, left out: ${empty}\n` : ''}New entries: ${fresh.length}\nAlready here: ${list.length - fresh.length}\nPhotos to import: ${total}\n`
+    + (videos ? `Videos: ${videos} (only noted in the entry for now)\n` : '')
+    + '\nImport now? This can take a few minutes.')) return;
+
+  let doneEntries = 0, donePhotos = 0, error = '';
+  const failed = [];
+  const progress = () => openSheet(`<h3>Importing…</h3><p>${donePhotos} of ${plural(total, 'photo', 'photos')}, ${doneEntries} of ${plural(fresh.length, 'entry', 'entries')}.
+    Please keep this window open and visible.</p>`);
+  progress();
+  try {
+    for (const job of work) {
+      const queue = [...job.sources];
+      const worker = async () => {
+        for (let s = queue.shift(); s; s = queue.shift()) {
+          let blob;
+          try {
+            const data = await job.zip.read(s.file);
+            const camera = readPhotoInfo(data); // the camera knows the local time best
+            if (camera && camera.taken && job.entry.photoInfo[s.id]) job.entry.photoInfo[s.id].taken = camera.taken;
+            blob = await shrinkImage(new Blob([data]));
+            if (!blob) throw new Error('empty photo');
+          } catch (e) { failed.push(s.file); continue; }
+          await DB.put('photos', { id: s.id, blob });
+          donePhotos++;
+        }
+      };
+      await Promise.all([worker(), worker(), worker()]);
+      // The entry comes after its photos: an interrupted import simply continues next time.
+      if (job.fresh) { await DB.put('entries', job.entry); doneEntries++; }
+      progress();
+    }
+  } catch (e) { error = e && e.message ? e.message : String(e); }
+  [...photoURLs.keys()].forEach(forgetPhoto);
+  await loadEntries();
+  askPersist();
+  render();
+  openSheet(`<h3>${error || failed.length ? 'Import not complete' : 'Import finished'}</h3>
+    <p>${plural(doneEntries, 'entry', 'entries')} and ${plural(donePhotos, 'photo', 'photos')} imported.
+      ${videos ? `${plural(videos, 'video is', 'videos are')} only noted in the entries.` : ''}
+      ${empty ? `${plural(empty, 'empty entry was', 'empty entries were')} left out.` : ''}</p>
+    ${error ? `<p>⚠️ The import stopped: ${esc(error)}<br>Choose the same files again to continue.</p>` : ''}
+    ${failed.length ? `<p>⚠️ ${plural(failed.length, 'photo', 'photos')} could not be read. Choose the same files again to try once more.</p>` : ''}
+    <p>Please keep your Day One files: they have the full-size photos and the videos.</p>
+    <button class="primary" data-action="backup">Save a backup</button>
+    <button class="secondary" data-action="closeSheet">Later</button>`);
 }
 
 // ---------------------------------------------------------------------
