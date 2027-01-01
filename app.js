@@ -1357,7 +1357,8 @@ async function backupStep(job) {
       [index, ...photos.map(p => p.blob)]);
     pack = { file: made.file, info: { file: made.id, name: made.name, key: made.key, photos: photos.map(p => p.id) } };
   }
-  const last = !job.todo.length;
+  // Browsers may block a second download, so there the text file gets a step of its own.
+  const last = !job.todo.length && (!pack || canShare([pack.file]));
   const files = pack ? [pack.file] : [];
   const packs = pack ? [...job.record.packs, pack.info] : job.record.packs;
   if (last) {
@@ -1372,7 +1373,8 @@ async function backupStep(job) {
     <p>${last ? `${plural(job.entryList.length, 'entry', 'entries')}${photos.length ? ' and ' : ''}` : ''}${photos.length ? plural(photos.length, 'photo', 'photos') : ''}
       · ${plural(files.length, 'file', 'files')} · ${sizeText(files.reduce((n, f) => n + f.size, 0))}
       · ${session ? 'locked with your journal password' : job.lock ? 'locked with your password' : 'not locked'}</p>
-    ${last ? '' : `<p>${plural(job.todo.length, 'more photo follows', 'more photos follow')}. You can stop at any time and continue later.</p>`}
+    ${last ? '' : job.todo.length ? `<p>${plural(job.todo.length, 'more photo follows', 'more photos follow')}. You can stop at any time and continue later.</p>`
+      : '<p><b>One more step:</b> the text file with all your entries comes next. Without it, the photos cannot be restored.</p>'}
     ${last && job.missing ? `<p>⚠️ ${plural(job.missing, 'photo is', 'photos are')} missing on this device and not in this backup. Keep your older backups.</p>` : ''}
     ${last && job.failed ? `<p>⚠️ ${plural(job.failed, 'entry', 'entries')} could not be opened and ${job.failed === 1 ? 'is' : 'are'} not in this backup. Keep your older backups.</p>` : ''}
     ${unsaved ? `<p>${plural(unsaved, 'unsaved draft is', 'unsaved drafts are')} not included.</p>` : ''}
@@ -1402,8 +1404,9 @@ async function backupStep(job) {
   });
 }
 
+const canShare = files => !!(navigator.canShare && navigator.canShare({ files }));
 async function saveFiles(files) {
-  if (navigator.canShare && navigator.canShare({ files })) {
+  if (canShare(files)) {
     try {
       // No title: iOS would save it as an extra "Text.txt" file.
       await navigator.share({ files });
@@ -1559,6 +1562,12 @@ async function restorePacks(files) {
       index.forEach(p => { if (wanted.has(p.id)) found.add(p.id); });
       packs.push({ reader: r, index });
     } catch (e) { broken.push(r.name); }
+  }
+  if (!texts.length && !found.size && !broken.length) {
+    const more = wanted.size ? whereAre(wanted, before) : '';
+    stop('You chose only photo files. None of their photos belong to an entry on this device.\n\n'
+      + 'Please also choose the text file that was saved with them. Its name starts with “journal-text”.' + (more && `\n\nPhotos missing here:${more}`));
+    return;
   }
   if (!use.length && !found.size) {
     await rememberPacks(infos);
