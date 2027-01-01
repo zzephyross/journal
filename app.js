@@ -152,11 +152,30 @@ async function loadEntries() {
   entries = (await DB.all('entries')).map(normalize);
   sortEntries();
 }
+// What we know about each photo: where (lat, lon) and when (taken) it was made.
+// It is stored in the entry, so backups and restores carry it along.
+function cleanPhotoInfo(info, photos) {
+  const out = {};
+  for (const p of photos) {
+    const i = info && Object.prototype.hasOwnProperty.call(info, p) ? info[p] : null;
+    if (!i) continue;
+    const keep = {};
+    if (validPlace(i.lat, i.lon)) { keep.lat = i.lat; keep.lon = i.lon; }
+    if (typeof i.taken === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d([+-]\d\d:\d\d)?$/.test(i.taken)) keep.taken = i.taken;
+    if (Object.keys(keep).length) out[p] = keep;
+  }
+  return out;
+}
+const validPlace = (lat, lon) => Number.isFinite(lat) && Number.isFinite(lon)
+  && Math.abs(lat) <= 90 && Math.abs(lon) <= 180 && !(lat === 0 && lon === 0);
+const placedPhotos = e => e.photos.filter(p => e.photoInfo[p] && 'lat' in e.photoInfo[p]);
+
 function normalize(e) {
+  const photos = Array.isArray(e.photos) ? e.photos : [];
   return {
     id: e.id, date: e.date, title: e.title || '', text: e.text || '',
     mood: e.mood || null, tags: Array.isArray(e.tags) ? e.tags : [],
-    photos: Array.isArray(e.photos) ? e.photos : [],
+    photos, photoInfo: cleanPhotoInfo(e.photoInfo, photos),
     created: e.created || e.date, updated: e.updated || e.date,
   };
 }
@@ -199,6 +218,79 @@ function forgetPhoto(id) {
   const url = photoURLs.get(id);
   if (url) URL.revokeObjectURL(url);
   photoURLs.delete(id);
+}
+
+// Read place and time from the original photo. This has to happen before the photo is
+// made smaller, because that removes all camera details from the picture itself.
+function readPhotoInfo(buffer) {
+  try {
+    const v = new DataView(buffer);
+    const start = findExif(v);
+    if (start < 0) return null;
+    const little = v.getUint16(start) === 0x4949;
+    const u16 = o => v.getUint16(start + o, little);
+    const u32 = o => v.getUint32(start + o, little);
+    const SIZE = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8 };
+    const readDir = offset => {
+      const tags = new Map();
+      for (let i = 0, n = u16(offset); i < n; i++) {
+        const at = offset + 2 + i * 12;
+        const size = (SIZE[u16(at + 2)] || 1) * u32(at + 4);
+        tags.set(u16(at), { at: size <= 4 ? at + 8 : u32(at + 8), count: u32(at + 4), value: u32(at + 8) });
+      }
+      return tags;
+    };
+    const text = t => {
+      if (!t) return '';
+      let out = '';
+      for (let i = 0; i < Math.min(t.count, 40); i++) {
+        const c = v.getUint8(start + t.at + i);
+        if (!c) break;
+        out += String.fromCharCode(c);
+      }
+      return out.trim();
+    };
+    const degrees = t => {
+      if (!t || t.count !== 3) return NaN;
+      const part = i => {
+        const n = u32(t.at + i * 8), d = u32(t.at + i * 8 + 4);
+        return d ? n / d : (n ? NaN : 0);
+      };
+      return part(0) + part(1) / 60 + part(2) / 3600;
+    };
+    const info = {};
+    const main = readDir(u32(4));
+    if (main.has(0x8825)) {
+      const gps = readDir(main.get(0x8825).value);
+      const lat = degrees(gps.get(2)) * (text(gps.get(1)) === 'S' ? -1 : 1);
+      const lon = degrees(gps.get(4)) * (text(gps.get(3)) === 'W' ? -1 : 1);
+      if (validPlace(lat, lon)) { info.lat = +lat.toFixed(6); info.lon = +lon.toFixed(6); }
+    }
+    if (main.has(0x8769)) {
+      const exif = readDir(main.get(0x8769).value);
+      const m = text(exif.get(0x9003)).match(/^(\d{4}):(\d\d):(\d\d) (\d\d:\d\d:\d\d)$/);
+      const zone = text(exif.get(0x9011));
+      if (m) info.taken = `${m[1]}-${m[2]}-${m[3]}T${m[4]}${/^[+-]\d\d:\d\d$/.test(zone) ? zone : ''}`;
+    }
+    return Object.keys(info).length ? info : null;
+  } catch (e) { return null; } // unusual or damaged camera details: the photo itself is still fine
+}
+// Position of the camera details in a JPEG, or in other formats such as HEIC.
+function findExif(v) {
+  const isStart = o => o + 8 <= v.byteLength && (v.getUint32(o) === 0x49492a00 || v.getUint32(o) === 0x4d4d002a);
+  const isExif = o => v.getUint32(o) === 0x45786966 && v.getUint16(o + 4) === 0 && isStart(o + 6);
+  if (v.getUint16(0) === 0xffd8) {
+    let o = 2;
+    while (o + 10 < v.byteLength && v.getUint8(o) === 0xff) {
+      const kind = v.getUint8(o + 1);
+      if (kind === 0xda) return -1;
+      if (kind === 0xe1 && isExif(o + 4)) return o + 10;
+      o += 2 + v.getUint16(o + 2);
+    }
+    return -1;
+  }
+  for (let o = 0; o + 14 < v.byteLength; o++) if (v.getUint8(o) === 0x45 && isExif(o)) return o + 6;
+  return -1;
 }
 
 // Make phone photos smaller (max 1600 px, JPEG) so the journal stays light.
@@ -378,10 +470,19 @@ function renderEntry(id) {
       ${e.tags.length ? `<div class="tags">${e.tags.map(t =>
         `<button class="tag" data-action="tag" data-tag="${esc(t)}">#${esc(t)}</button>`).join('')}</div>` : ''}
     </article>
+    ${placeLine(e)}
     <p class="section-foot">${wordCount(e.title + ' ' + e.text)} words${e.updated && e.updated !== e.created
       ? ` · edited ${fmt(e.updated, { day: 'numeric', month: 'short', year: 'numeric' })}` : ''}</p>
     <button class="danger-btn" data-action="deleteEntry" data-id="${esc(e.id)}">Delete entry</button>`;
   hydratePhotos();
+}
+
+// For now only whether the place is known; the map comes later.
+function placeLine(e) {
+  const n = placedPhotos(e).length;
+  if (!n) return '';
+  const text = e.photos.length === 1 ? 'Location saved with this photo' : `Location saved for ${n} of ${e.photos.length} photos`;
+  return `<p class="section-foot">📍 ${text}</p>`;
 }
 
 async function deleteEntry(id) {
@@ -435,10 +536,10 @@ function draftForDay(day) {
 }
 
 function saveDraft(ed = editor) {
-  const { session, id, date, title, text, mood, tags, photos } = ed;
+  const { session, id, date, title, text, mood, tags, photos, photoInfo } = ed;
   if (ed.isNew && !ed.loading && !hasContent(ed)) { storageDel(DRAFT_PREFIX + ed.key); return; }
   const ok = storageSet(DRAFT_PREFIX + ed.key, JSON.stringify({
-    session, id, date: date || ed.startDate, title, text, mood, tags, photos, added: [...ed.added], removed: [...ed.removed],
+    session, id, date: date || ed.startDate, title, text, mood, tags, photos, photoInfo, added: [...ed.added], removed: [...ed.removed],
   }));
   if (!ok && !ed.warned) { ed.warned = true; toast('This text cannot be kept as a draft. Please save it before leaving.'); }
 }
@@ -479,7 +580,7 @@ function renderEditor(id, dayParam, draftKey) {
       routeKey, key: existing ? existing.id : 'new:' + session, session, saving: false, loading: 0,
       id: src.id, isNew: !existing, created: existing ? existing.created : null,
       date: toLocalInput(src.date), startDate: toLocalInput(src.date), title: src.title, text: src.text, mood: src.mood,
-      tags: src.tags.join(', '), photos: [...src.photos],
+      tags: src.tags.join(', '), photos: [...src.photos], photoInfo: { ...src.photoInfo },
       added: new Set(), removed: new Set(), dirty: false,
     };
     if (draft) {
@@ -490,6 +591,7 @@ function renderEditor(id, dayParam, draftKey) {
       if (draft.session) editor.session = draft.session;
       if (!existing) { editor.startDate = draft.date; if (draft.id) editor.id = draft.id; }
       if (draft.photos) editor.photos = [...draft.photos];
+      if (draft.photoInfo) editor.photoInfo = { ...draft.photoInfo };
       setTimeout(() => toast('Your unsaved entry was restored'), 300);
     }
   }
@@ -507,6 +609,8 @@ function renderEditor(id, dayParam, draftKey) {
       <input class="ed-title" id="ed-title" placeholder="Title (optional)" value="${esc(editor.title)}">
       <textarea id="ed-text" placeholder="${esc(PROMPTS[0])}">${esc(editor.text)}</textarea>
       <div class="ed-photos" id="ed-photos"></div>
+      <p class="ed-place" id="ed-place" hidden>Photos without 📍 have no location. To include it, tap Options in the
+        photo picker and turn on Location.</p>
       <div class="ed-tools">
         <label>📷 Add photos<input type="file" id="ed-file" accept="image/*" multiple hidden></label>
         <button type="button" data-action="prompt">💡 Give me an idea</button>
@@ -536,8 +640,11 @@ function readEditor() {
 
 function renderEditorPhotos() {
   const box = $('#ed-photos');
+  const hasPlace = p => editor.photoInfo[p] && 'lat' in editor.photoInfo[p];
   box.innerHTML = editor.photos.map(p =>
-    `<div><img data-photo="${esc(p)}" alt=""><button type="button" data-action="removePhoto" data-id="${esc(p)}" aria-label="Remove photo">✕</button></div>`).join('');
+    `<div><img data-photo="${esc(p)}" alt="">${hasPlace(p) ? '<span class="pin" title="Location saved">📍</span>' : ''}<button type="button" data-action="removePhoto" data-id="${esc(p)}" aria-label="Remove photo">✕</button></div>`).join('');
+  const added = editor.photos.filter(p => editor.added.has(p));
+  $('#ed-place').hidden = !added.some(p => !hasPlace(p));
   hydratePhotos(box);
 }
 
@@ -564,7 +671,9 @@ async function storePhotos(ed, files) {
   for (const f of files) {
     if (closedSessions.has(ed.session)) return;
     const pid = newId();
+    let info = null;
     try {
+      info = readPhotoInfo(await f.arrayBuffer());
       const blob = await shrinkImage(f);
       if (!blob) throw new Error('empty photo');
       await DB.put('photos', { id: pid, blob });
@@ -574,6 +683,7 @@ async function storePhotos(ed, files) {
     const live = editor && editor.key === ed.key ? editor : ed;
     live.added.add(pid);
     live.photos.push(pid);
+    if (info) live.photoInfo[pid] = info;
     live.dirty = true;
     saveDraft(live);
     if (live === editor) renderEditorPhotos();
@@ -585,6 +695,7 @@ async function removePhoto(pid) {
   const ed = editor;
   if (ed.saving) return;
   ed.photos = ed.photos.filter(p => p !== pid);
+  delete ed.photoInfo[pid];
   const wasNew = ed.added.delete(pid);
   if (!wasNew) ed.removed.add(pid);
   ed.dirty = true;
@@ -612,7 +723,7 @@ async function saveEntry() {
     const now = new Date().toISOString();
     const entry = normalize({
       id: ed.id, date: date.toISOString(), title: ed.title.trim(), text: ed.text.replace(/\s+$/, ''),
-      mood: ed.mood, tags: parseTags(ed.tags), photos: ed.photos,
+      mood: ed.mood, tags: parseTags(ed.tags), photos: ed.photos, photoInfo: ed.photoInfo,
       created: ed.created || now, updated: now,
     });
     await DB.put('entries', entry);
