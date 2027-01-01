@@ -337,3 +337,37 @@ body.covered::after { content: ''; position: fixed; inset: 0; z-index: 50; backg
 .map-count { margin: 0 4px 10px; }
 .map-open { padding: 8px 16px; font-size: 15px; }
 .map-actions { flex-shrink: 0; }
+
+/* ---------- On this day ---------- */
+.memories { margin: 14px 0 6px; }
+.memories-head { display: flex; align-items: baseline; justify-content: space-between; margin: 0 4px 10px; }
+.memories-head b { font-size: 20px; }
+.memories-head span { color: var(--muted); font-size: 15px; }
+.memory-row {
+  display: flex; gap: 12px; margin: 0 -16px; padding: 0 16px; overflow-x: auto;
+  scroll-snap-type: x mandatory; scroll-padding: 0 16px; scrollbar-width: none; -webkit-overflow-scrolling: touch;
+}
+.memory-row::-webkit-scrollbar { display: none; }
+.memory-card {
+  position: relative; flex: 0 0 min(78%, 320px); height: 210px; overflow: hidden; scroll-snap-align: start;
+  display: flex; flex-direction: column; justify-content: space-between; align-items: flex-start;
+  border-radius: 18px; background: #3b3a8f; color: #fff; text-decoration: none;
+}
+.memory-row.single .memory-card { flex-basis: 100%; }
+.memory-card.plain { background: linear-gradient(150deg, #5856d6, #34327f); }
+.memory-card .memory-photo { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; object-fit: cover; }
+.memory-ago {
+  position: relative; margin: 12px; padding: 4px 11px; border-radius: 99px;
+  background: rgba(0, 0, 0, 0.55); font-size: 13px; font-weight: 600;
+}
+.memory-text {
+  position: relative; box-sizing: border-box; width: 100%; padding: 34px 14px 13px;
+  background: linear-gradient(transparent, rgba(0, 0, 0, 0.55) 45%, rgba(0, 0, 0, 0.8));
+}
+.memory-card.plain .memory-text { background: none; padding-top: 0; }
+.memory-text b, .memory-body {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere;
+}
+.memory-text b { font-size: 18px; line-height: 1.25; }
+.memory-body { margin-top: 4px; font-size: 15px; line-height: 1.35; }
+.memory-text small { display: block; margin-top: 4px; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

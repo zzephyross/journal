@@ -370,13 +370,17 @@ function hydratePhotos(root = view) {
       showPhotos(near.filter(img => img.isConnected));
     }, { rootMargin: '800px 0px' });
   }
-  images.forEach(img => photoWatch.observe(img));
+  // The cards beside the screen are ready before they are swiped in.
+  const beside = images.filter(img => img.classList.contains('memory-photo'));
+  showPhotos(beside);
+  images.filter(img => !beside.includes(img)).forEach(img => photoWatch.observe(img));
 }
 async function showPhotos(images) {
   for (const img of images) {
     if (!img.isConnected) continue;
     const url = await photoURL(img.dataset.photo);
     if (url) img.src = url;
+    else if (img.classList.contains('memory-photo')) img.remove(); // the coloured card stays
     else {
       const gone = document.createElement('div');
       gone.className = 'photo-missing' + (img.classList.contains('thumb') ? ' thumb' : '');
@@ -588,12 +592,26 @@ function onThisDay() {
   const year = today.getFullYear();
   const old = entries.filter(e => dayKey(e.date).slice(5) === md && new Date(e.date).getFullYear() < year);
   if (!old.length) return '';
-  const rows = old.map(e => {
+  const cards = old.map(e => {
     const ago = year - new Date(e.date).getFullYear();
-    return `<a class="memory" href="#/entry/${encodeURIComponent(e.id)}">${esc(splitTitle(e).title)}
-      <span>· ${ago} year${ago > 1 ? 's' : ''} ago</span></a>`;
+    const { title, body } = splitTitle(e);
+    const town = e.place ? e.place.city || e.place.name || '' : '';
+    // Without any text, the place says more than the word "Photo".
+    const named = e.title.trim() || e.text.trim();
+    const more = [new Date(e.date).getFullYear(), named ? town : '',
+      e.photos.length > 1 ? plural(e.photos.length, 'photo', 'photos') : ''].filter(Boolean).join(' · ');
+    return `<a class="memory-card${e.photos.length ? '' : ' plain'}" href="#/entry/${encodeURIComponent(e.id)}">
+      ${e.photos.length ? `<img class="memory-photo" data-photo="${esc(e.photos[0])}" alt="">` : ''}
+      <span class="memory-ago">${plural(ago, 'year', 'years')} ago</span>
+      <span class="memory-text">
+        <b>${esc(named ? title : town || title)}</b>
+        ${body && !e.photos.length ? `<span class="memory-body">${esc(body.slice(0, 240))}</span>` : ''}
+        <small>${esc(more)}</small>
+      </span></a>`;
   }).join('');
-  return `<div class="banner"><b>On this day</b>${rows}</div>`;
+  return `<section class="memories" aria-label="On this day">
+    <div class="memories-head"><b>On this day</b><span>${fmt(today, { day: 'numeric', month: 'long' })}</span></div>
+    <div class="memory-row${old.length === 1 ? ' single' : ''}">${cards}</div></section>`;
 }
 
 function renderTimeline() {
