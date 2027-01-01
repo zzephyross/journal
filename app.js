@@ -44,7 +44,7 @@ const PROMPTS = [
 let entries = [];          // all entries, newest first
 let editor = null;         // the entry being written or edited
 let navCount = 0;          // how many pages we moved inside the app (for "back")
-const state = { query: '', calMonth: null, calDay: null, today: null };
+const state = { query: '', calMonth: null, calDay: null, today: null, map: null };
 
 // ---------------------------------------------------------------------
 // Small helpers
@@ -358,8 +358,23 @@ async function photoURL(id) {
   }
   return photoURLs.get(id);
 }
-async function hydratePhotos(root = view) {
-  for (const img of root.querySelectorAll('img[data-photo]')) {
+// Photos are opened only when they come close to the screen: a long journal has hundreds.
+let photoWatch = null;
+function hydratePhotos(root = view) {
+  const images = [...root.querySelectorAll('img[data-photo]:not([src])')];
+  if (!('IntersectionObserver' in window)) { showPhotos(images); return; }
+  if (!photoWatch) {
+    photoWatch = new IntersectionObserver(seen => {
+      const near = seen.filter(s => s.isIntersecting || !s.target.isConnected).map(s => s.target);
+      near.forEach(img => photoWatch.unobserve(img));
+      showPhotos(near.filter(img => img.isConnected));
+    }, { rootMargin: '800px 0px' });
+  }
+  images.forEach(img => photoWatch.observe(img));
+}
+async function showPhotos(images) {
+  for (const img of images) {
+    if (!img.isConnected) continue;
     const url = await photoURL(img.dataset.photo);
     if (url) img.src = url;
     else {
@@ -489,6 +504,7 @@ function render() {
   const today = dayKey(new Date());
   if (state.today !== today) { state.today = today; state.calMonth = null; state.calDay = null; }
   if (name === 'calendar') renderCalendar();
+  else if (name === 'map') renderMap();
   else if (name === 'settings') renderSettings();
   else if (name === 'entry') renderEntry(decodeURIComponent(a));
   else if (name === 'new') renderEditor(null, a);
@@ -637,7 +653,7 @@ function renderEntry(id) {
       ${e.tags.length ? `<div class="tags">${e.tags.map(t =>
         `<button class="tag" data-action="tag" data-tag="${esc(t)}">#${esc(t)}</button>`).join('')}</div>` : ''}
     </article>
-    ${entryPlace(e)}${placeLine(e)}${videoLine(e)}
+    ${entryPlace(e)}${placeLine(e)}${mapButton(e)}${videoLine(e)}
     <p class="section-foot">${wordCount(e.title + ' ' + e.text)} words${e.updated && e.updated !== e.created
       ? ` · edited ${fmt(e.updated, { day: 'numeric', month: 'short', year: 'numeric' })}` : ''}</p>
     <button class="danger-btn" data-action="deleteEntry" data-id="${esc(e.id)}">Delete entry</button>`;
@@ -650,6 +666,10 @@ function entryPlace(e) {
   const names = [...new Set([p.name, p.city, p.country].filter(Boolean))];
   return `<p class="section-foot">📍 ${esc(names.join(', ') || formatPlace(p))}</p>`;
 }
+function mapButton(e) {
+  return e.place || placedPhotos(e).length
+    ? `<button class="tb map-open" data-action="showOnMap" data-id="${esc(e.id)}">Show on my map</button>` : '';
+}
 function videoLine(e) {
   if (!e.videos.length) return '';
   const length = s => `${Math.floor(s / 60)}:${pad(Math.round(s) % 60)}`;
@@ -657,7 +677,6 @@ function videoLine(e) {
     Videos are not in Journal yet. Please keep your Day One files.</p>`;
 }
 
-// For now only whether the place is known; the map comes later.
 function placeLine(e) {
   const n = placedPhotos(e).length;
   if (!n) return '';
@@ -676,7 +695,7 @@ function photoCaption(id) {
   const taken = info.taken ? fmt(info.taken.slice(0, 19), { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
   return `<div class="caption">
     ${taken ? `<div>${taken}</div>` : ''}
-    <div>${placed ? `📍 ${formatPlace(info)}` : 'No location saved'}</div>
+    <div>${placed ? `📍 <span id="caption-place">${formatPlace(info)}</span>` : 'No location saved'}</div>
     ${placed ? `<a class="map-link" href="https://maps.apple.com/?ll=${info.lat},${info.lon}&q=Photo" target="_blank" rel="noopener noreferrer">Show in Apple Maps</a>
       <small>This sends the place to Apple.</small>` : ''}
   </div>`;
@@ -2066,6 +2085,7 @@ function passwordDone(title, left) {
 // ---------------------------------------------------------------------
 
 const actions = {
+  ...mapActions,
   back: goBack,
   backup: whileBusy(() => createBackup()),
   backupAll() {
@@ -2132,6 +2152,16 @@ const actions = {
     if (!el.src) return;
     overlay.className = 'open viewer';
     overlay.innerHTML = `<button class="viewer-close" aria-label="Close">✕</button><img src="${el.src}" alt="">${photoCaption(el.dataset.photo)}`;
+    // The name of the closest town comes from the map inside the app.
+    const spot = $('#caption-place');
+    const e = spot && entries.find(x => x.photos.includes(el.dataset.photo));
+    if (e) {
+      const { lat, lon } = e.photoInfo[el.dataset.photo];
+      loadMapData().then(data => {
+        const text = placeText(describePlace(data, lat, lon));
+        if (text) spot.innerHTML = `${esc(text)}<small>${formatPlace({ lat, lon })}</small>`;
+      }).catch(() => {}); // the position alone stays
+    }
   },
 };
 

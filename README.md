@@ -5,3 +5,5 @@ With a password set, entries, photos and drafts are encrypted on the device (AES
 Backups are files you save yourself, locked with the same password: a small text file each time, and photo files with only the new photos. A forgotten password cannot be reset.
 
 After changing a file, raise `?v=` in index.html and `CACHE` + `FILES` in sw.js.
+
+The map works without a map service: `map-data.json` holds borders from Natural Earth (public domain) and towns from GeoNames (CC BY 4.0), made with `tools/make-map-data.py`.

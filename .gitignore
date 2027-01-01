@@ -1,3 +1,4 @@
 _test*
 *.json
 !manifest.webmanifest
+!map-data.json

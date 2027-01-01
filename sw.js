@@ -1,12 +1,14 @@
 // Offline support: keeps a copy of the app on the phone so it opens without internet.
 // Raise the version number (here AND the ?v= in index.html) after changing any file.
 // Your journal entries are NOT in here – they live in the browser's database on your phone.
-const CACHE = 'journal-v8';
+const CACHE = 'journal-v9';
 const FILES = [
   './',
   'index.html',
-  'styles.css?v=8',
-  'app.js?v=8',
+  'styles.css?v=9',
+  'app.js?v=9',
+  'map.js?v=9',
+  'map-data.json?v=1',
   'manifest.webmanifest',
   'icons/icon-180.png',
   'icons/icon-192.png',
@@ -36,6 +38,11 @@ self.addEventListener('fetch', event => {
 
   event.respondWith((async () => {
     const cache = await caches.open(CACHE);
+    // The map data is large and only changes together with its ?v= number: no need to ask for it again.
+    if (url.pathname.endsWith('/map-data.json')) {
+      const saved = await cache.match(event.request);
+      if (saved) return saved;
+    }
     const network = fetch(event.request, { cache: 'no-cache' }).then(response => {
       if (response.ok) cache.put(event.request, response.clone());
       return response;
