@@ -664,6 +664,7 @@ function renderEntry(id) {
   view.innerHTML = `
     <article class="card full">
       <div class="edate">${fmtLong(e.date)} · ${fmtTime(e.date)}</div>
+      ${entryPlaceButton(e)}
       ${e.title ? `<h2>${esc(e.title)}</h2>` : ''}
       ${m ? `<span class="mood-chip">${m.e} ${m.l}</span>` : ''}
       ${photos}
@@ -676,11 +677,13 @@ function renderEntry(id) {
       ? ` · edited ${fmt(e.updated, { day: 'numeric', month: 'short', year: 'numeric' })}` : ''}</p>
     <button class="danger-btn" data-action="deleteEntry" data-id="${esc(e.id)}">Delete entry</button>`;
   hydratePhotos();
+  nameEntryPlace(e);
 }
 
+// The exact place, if more is known than the town below the date.
 function entryPlace(e) {
   const p = e.place;
-  if (!p) return '';
+  if (!p || !p.name || !p.city || p.name === p.city) return '';
   const names = [...new Set([p.name, p.city, p.country].filter(Boolean))];
   return `<p class="section-foot">📍 ${esc(names.join(', ') || formatPlace(p))}</p>`;
 }
@@ -696,10 +699,10 @@ function videoLine(e) {
 }
 
 function placeLine(e) {
-  const n = placedPhotos(e).length;
-  if (!n) return '';
-  const text = e.photos.length === 1 ? 'Location saved with this photo' : `Location saved for ${n} of ${e.photos.length} photos`;
-  return `<p class="section-foot">📍 ${text}. Tap a photo to see where it was taken.</p>`;
+  const n = placedPhotos(e).length, all = e.photos.length;
+  if (!all) return '';
+  return `<p class="section-foot">${n && n < all ? `${n} of ${all} photos have a location. ` : ''}Tap a photo to ${
+    n ? 'see or change where it was taken' : 'add where it was taken'}.</p>`;
 }
 const formatPlace = ({ lat, lon }) =>
   `${Math.abs(lat).toFixed(4)}° ${lat < 0 ? 'S' : 'N'}, ${Math.abs(lon).toFixed(4)}° ${lon < 0 ? 'W' : 'E'}`;
@@ -716,6 +719,7 @@ function photoCaption(id) {
     <div>${placed ? `📍 <span id="caption-place">${formatPlace(info)}</span>` : 'No location saved'}</div>
     ${placed ? `<a class="map-link" href="https://maps.apple.com/?ll=${info.lat},${info.lon}&q=Photo" target="_blank" rel="noopener noreferrer">Show in Apple Maps</a>
       <small>This sends the place to Apple.</small>` : ''}
+    ${e ? `<button class="map-link" data-action="setPhotoPlace" data-id="${esc(e.id)}" data-place="${esc(id)}">${placed ? 'Change location' : 'Add location'}</button>` : ''}
   </div>`;
 }
 
@@ -875,6 +879,7 @@ function renderEditor(id, dayParam, draftKey) {
       <div class="ed-place" id="ed-place" hidden>
         <button type="button" data-action="placeHere">📍 Use my current location</button>
         For photos you have just taken here. For photos from your library, tap Options in the photo picker and turn on Location.
+        You can also choose a place after saving: tap the photo.
       </div>
       <div class="ed-tools">
         <label>📷 Add photos<input type="file" id="ed-file" accept="image/*" multiple hidden></label>
@@ -959,15 +964,11 @@ async function storePhotos(ed, files) {
 // Photos taken directly in the app come without a location, so the phone's own position can be used.
 async function placeHere(button) {
   const ed = editor;
-  if (!navigator.geolocation) { alert('This device cannot tell its location.'); return; }
   button.disabled = true;
   button.textContent = 'Finding your location…';
   try {
-    const pos = await new Promise((resolve, reject) =>
-      navigator.geolocation.getCurrentPosition(resolve, reject, { enableHighAccuracy: true, timeout: 20000, maximumAge: 60000 }));
-    const lat = +pos.coords.latitude.toFixed(6), lon = +pos.coords.longitude.toFixed(6);
+    const { lat, lon } = await currentPosition();
     if (editor !== ed || ed.saving) return; // the editor was left in the meantime
-    if (!validPlace(lat, lon)) throw new Error('no position');
     for (const p of ed.photos) {
       if (ed.added.has(p) && !('lat' in (ed.photoInfo[p] || {}))) ed.photoInfo[p] = { ...ed.photoInfo[p], lat, lon };
     }
@@ -977,9 +978,7 @@ async function placeHere(button) {
     toast('Location added');
   } catch (e) {
     if (editor !== ed) return;
-    alert(e && e.code === 1
-      ? 'The app may not use your location. On the iPhone you can allow it in Settings → Privacy & Security → Location Services → Safari Websites.'
-      : 'Your location could not be found. Please try again.');
+    alert(e.message);
   } finally {
     button.disabled = false;
     button.textContent = '📍 Use my current location';
@@ -2104,6 +2103,7 @@ function passwordDone(title, left) {
 
 const actions = {
   ...mapActions,
+  ...placeActions,
   back: goBack,
   backup: whileBusy(() => createBackup()),
   backupAll() {

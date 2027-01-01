@@ -244,7 +244,8 @@ const mapActions = {
 // Drawing, moving and zooming
 // ---------------------------------------------------------------------
 
-function createMap(canvas, data, points) {
+// onMove(x, y): for choosing a place. It gets the centre of the map after every change.
+function createMap(canvas, data, points, onMove = null) {
   const ctx = canvas.getContext('2d');
   const visited = new Set(points.map(p => p.code).filter(Boolean));
   let W = 0, H = 0, ratio = 1;
@@ -395,6 +396,7 @@ function createMap(canvas, data, points) {
         ctx.fillText(g.count, sx(g.x), sy(g.y) + 0.5);
       }
     }
+    if (onMove) { onMove(cx, cy); return; }
     state.map = { cx, cy, k, ids: [...new Set([...chosen].map(p => p.id))], spots: [...chosen].map(p => p.x + '|' + p.y) };
   }
 
@@ -447,8 +449,9 @@ function createMap(canvas, data, points) {
     if (!fingers.delete(ev.pointerId) || fingers.size || several || ev.type !== 'pointerup') return;
     if (moved > 6 || Date.now() - started > 600) return;
     const at = where(ev);
-    if (Date.now() - lastTap < 320) { lastTap = 0; zoomAt(2, at.x, at.y); return; }
+    if (Date.now() - lastTap < 320) { lastTap = 0; if (onMove) zoomAt(2, W / 2, H / 2); else zoomAt(2, at.x, at.y); return; }
     lastTap = Date.now();
+    if (onMove) { cx += (at.x - W / 2) / k; cy += (at.y - H / 2) / k; changed(); return; }
     let best = null, near = Infinity;
     for (const g of groups) {
       const far = Math.hypot((g.x - cx) * k + W / 2 - at.x, (g.y - cy) * k + H / 2 - at.y) - g.r;
