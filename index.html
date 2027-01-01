@@ -9,45 +9,34 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="Journal">
-  <meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0d1011" media="(prefers-color-scheme: dark)">
   <title>Journal</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="apple-touch-icon" href="icons/icon-180.png">
   <link rel="icon" type="image/png" href="icons/icon-192.png">
   <!-- After changing a file: raise ?v= here and CACHE + FILES in sw.js -->
-  <link rel="stylesheet" href="styles.css?v=12">
+  <link rel="stylesheet" href="styles.css?v=13">
 </head>
 <body>
-  <header id="topbar"></header>
-  <main id="view"></main>
-
-  <a id="fab" href="#/new" aria-label="New entry">+</a>
-
-  <nav id="tabbar">
-    <a href="#/" data-tab="journal">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h11a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3z"/><path d="M5 17a3 3 0 0 1 3-3h11M9 8h6"/></svg>
-      Journal
-    </a>
-    <a href="#/calendar" data-tab="calendar">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="4" y="5" width="16" height="16" rx="2"/><path d="M4 10h16M9 3v4M15 3v4"/></svg>
-      Calendar
-    </a>
-    <a href="#/map" data-tab="map">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21c4.5-4.7 7-8.2 7-11a7 7 0 0 0-14 0c0 2.8 2.5 6.3 7 11z"/><circle cx="12" cy="10" r="2.5"/></svg>
-      Map
-    </a>
-    <a href="#/settings" data-tab="settings">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 5-3 8.5-7 10-4-1.5-7-5-7-10V6z"/><path d="M9 12l2 2 4-4"/></svg>
-      Backup
-    </a>
-  </nav>
+  <div id="app">
+    <main id="stage"></main>
+    <nav id="nav" aria-label="Main">
+      <a href="#/" data-tab="today">Today</a>
+      <a href="#/calendar" data-tab="days">Days</a>
+      <a href="#/map" data-tab="places">Places</a>
+      <a href="#/find" data-tab="find">Find</a>
+    </nav>
+    <section id="entry" aria-label="Entry" hidden></section>
+    <section id="viewer" aria-label="Photo" hidden></section>
+  </div>
 
   <div id="overlay"></div>
-  <div id="toast"></div>
+  <div id="toast" role="status"></div>
 
-  <script src="map.js?v=12"></script>
-  <script src="place.js?v=12"></script>
-  <script src="app.js?v=12"></script>
+  <script src="map.js?v=13"></script>
+  <script src="place.js?v=13"></script>
+  <script src="pages.js?v=13"></script>
+  <script src="app.js?v=13"></script>
 </body>
 </html>

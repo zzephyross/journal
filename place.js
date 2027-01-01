@@ -74,8 +74,21 @@ async function currentPosition() {
 
 function entryPlaceButton(e) {
   const known = e.place || placedPhotos(e).length;
-  return `<button class="eplace${known ? '' : ' none'}" id="eplace" data-action="setEntryPlace" data-id="${esc(e.id)}">${
-    known ? esc(savedPlaceName(e.place)) || '…' : '+ Add location'}</button>`;
+  return `<button id="eplace" data-action="${known ? 'aboutPlace' : 'setEntryPlace'}" data-id="${esc(e.id)}">${
+    known ? esc(savedPlaceName(e.place)) || '…' : 'Add a place'}</button>`;
+}
+// What can be done with the place of an entry.
+async function aboutPlace(id) {
+  const e = entries.find(x => x.id === id);
+  if (!e) return;
+  const spots = e.place ? [e.place] : placedPhotos(e).map(p => e.photoInfo[p]);
+  const p = e.place, exact = p && p.name && p.name !== p.city ? p.name : '';
+  openSheet(`<h3>${esc($('#eplace').textContent)}</h3>
+    ${exact ? `<p>${esc(exact)}</p>` : ''}<p>${formatPlace(spots[0])}</p>
+    <button class="keep" data-action="showOnMap" data-id="${esc(id)}"><span>Show on my map</span></button>
+    ${streetMapLink(spots[0], 'keep')}<p class="hint">${STREET_MAP_NOTE}</p>
+    <button class="keep" data-action="setEntryPlace" data-id="${esc(id)}"><span>${p || e.photos.length === 1 ? 'Change place' : 'Set a place for the whole entry'}</span></button>
+    <button class="secondary" data-action="closeSheet">Close</button>`);
 }
 const savedPlaceName = p => (p ? [...new Set([p.city || p.name, p.country].filter(Boolean))].join(', ') : '');
 
@@ -99,35 +112,32 @@ async function nameEntryPlace(e) {
 
 // photo: the id of a photo, or null for the entry itself.
 async function choosePlace(entryId, photo) {
-  const e = entries.find(x => x.id === entryId);
+  // "editor" is the entry that is being written and not saved yet.
+  const e = entryId === 'editor' ? editor && { ...editor, photos: [...editor.photos] } : entries.find(x => x.id === entryId);
   if (!e) return;
   const old = photo ? (validPlace((e.photoInfo[photo] || {}).lat, (e.photoInfo[photo] || {}).lon) ? e.photoInfo[photo] : null) : e.place;
   const others = e.photos.filter(p => p !== photo && !placedPhotos(e).includes(p)).length;
   openSheet(`<div class="picker">
-    <h3>${old ? 'Change location' : 'Add location'}</h3>
+    <h3>${old ? 'Change place' : 'Add a place'}</h3>
     <input type="search" id="pick-search" placeholder="Search for a town" autocomplete="off" autocorrect="off" spellcheck="false">
     <div id="pick-found"></div>
-    <div class="card map-box">
+    <div class="map-box">
       <canvas id="pick-map" role="img" aria-label="Map for choosing a place"></canvas>
       <div class="pick-pin" aria-hidden="true"></div>
-      <div class="map-buttons">
-        <button type="button" id="pick-in" aria-label="Zoom in">+</button>
-        <button type="button" id="pick-out" aria-label="Zoom out">−</button>
-      </div>
     </div>
     <p class="pick-name" id="pick-name" role="status">Loading the map…</p>
-    <button type="button" class="secondary" id="pick-here">📍 Use my current location</button>
+    <button type="button" class="secondary" id="pick-here">Use my current location</button>
     ${others ? `<label class="pick-more"><input type="checkbox" id="pick-others"> Also for ${photo
-      ? plural(others, 'other photo', 'other photos') : plural(others, 'photo', 'photos')} without a location</label>` : ''}
+      ? plural(others, 'other photo', 'other photos') : plural(others, 'photo', 'photos')} without a place</label>` : ''}
     ${photo && e.place ? `<label class="pick-more"><input type="checkbox" id="pick-entry"${e.photos.length === 1 ? ' checked' : ''}> Also for the entry itself</label>` : ''}
-    <button type="button" class="primary" id="pick-save" disabled>Save location</button>
-    ${old ? '<button type="button" class="danger-btn" id="pick-remove">Remove location</button>' : ''}
+    <button type="button" class="primary" id="pick-save" disabled>Save place</button>
+    ${old ? '<button type="button" class="keep stop" id="pick-remove">Remove place</button>' : ''}
     <button type="button" class="secondary" data-action="closeSheet">Cancel</button>
   </div>`);
   const canvas = $('#pick-map'), label = $('#pick-name'), save = $('#pick-save'), search = $('#pick-search');
   const open = () => canvas.isConnected;
   if (old) $('#pick-remove').onclick = () => {
-    if (confirm('Remove this location?')) savePlace(entryId, photo, null, {});
+    if (confirm('Remove this place?')) savePlace(entryId, photo, null, {});
   };
   let data;
   try { data = await loadMapData(); } catch (err) {
@@ -145,12 +155,10 @@ async function choosePlace(entryId, photo) {
     spot = { lat: +latOf(y).toFixed(6), lon: +(x * 360 - 180).toFixed(6) };
     save.disabled = !chosen || !validPlace(spot.lat, spot.lon);
     label.textContent = chosen || old ? placeText(describePlace(data, spot.lat, spot.lon)) || formatPlace(spot)
-      : 'Search, or move the map until the pin is at the right place.';
+      : 'Search, or move the map until the mark stands at the right place.';
   });
   const go = (p, zoom) => map.restore({ cx: worldX(p.lon), cy: worldY(p.lat), k: zoom });
   if (near) go(near, old ? 200000 : 25000); else map.restore({ cx: 0.52, cy: 0.35, k: 900 });
-  $('#pick-in').onclick = () => map.zoom(2);
-  $('#pick-out').onclick = () => map.zoom(0.5);
 
   let results = [];
   const choose = p => { chosen = true; go(p, 200000); };
@@ -158,7 +166,7 @@ async function choosePlace(entryId, photo) {
     results = findTowns(data, search.value);
     $('#pick-found').innerHTML = results.map((r, n) =>
       `<button type="button" data-n="${n}">${esc(r.text)}${r.hint ? ` <small>${esc(r.hint)}</small>` : ''}</button>`).join('')
-      || (search.value.trim().length > 1 ? '<p class="small">No town found. For a small village, move the map.</p>' : '');
+      || (search.value.trim().length > 1 ? '<p class="hint">No town found. For a small village, move the map.</p>' : '');
   };
   const pick = r => {
     search.value = r.text;
@@ -204,8 +212,9 @@ function closestKnownPlace(e) {
 
 // spot null: remove the location.
 async function savePlace(entryId, photo, spot, { others = false, entry = false, names = {} }) {
-  const e = entries.find(x => x.id === entryId); // as it is now, it may have changed meanwhile
-  if (!e) { closeSheet(); return; }
+  const own = entryId === 'editor';
+  const e = own ? editor : entries.find(x => x.id === entryId); // as it is now, it may have changed meanwhile
+  if (!e || e.saving) { closeSheet(); return; }
   const withPlace = (info, photos) => {
     const out = { ...info };
     for (const p of photos) {
@@ -216,8 +225,19 @@ async function savePlace(entryId, photo, spot, { others = false, entry = false, 
     }
     return out;
   };
-  const next = normalize({ ...e, photoInfo: withPlace(e.photoInfo, e.photos), updated: new Date().toISOString(),
-    place: !photo || entry ? (spot ? { ...names, lat: spot.lat, lon: spot.lon } : null) : e.place });
+  const whole = !photo || entry; // the place of the entry itself changes as well
+  const place = whole ? (spot ? { ...names, lat: spot.lat, lon: spot.lon } : null) : e.place;
+  const done = () => { closeSheet(); showCaption(); toast(spot ? 'Place saved' : 'Place removed'); };
+  if (own) {
+    e.photoInfo = withPlace(e.photoInfo, e.photos);
+    if (whole) { e.place = place; e.placeSet = true; }
+    e.dirty = true;
+    saveDraft(e);
+    showEditorDetails(e);
+    done();
+    return;
+  }
+  const next = normalize({ ...e, photoInfo: withPlace(e.photoInfo, e.photos), updated: new Date().toISOString(), place });
   try { await DB.put('entries', next); } catch (err) {
     alert('Saving failed: ' + (err && err.message ? err.message : err));
     return;
@@ -225,17 +245,16 @@ async function savePlace(entryId, photo, spot, { others = false, entry = false, 
   entries = entries.map(x => (x.id === entryId ? next : x));
   // Changes to this entry that are not saved yet get the new place as well.
   const draft = drafts.get(entryId);
-  if (draft && draft.photoInfo) storeDraft(entryId, { ...draft, photoInfo: withPlace(draft.photoInfo, draft.photos || e.photos) });
-  closeSheet();
+  if (draft && draft.photoInfo) storeDraft(entryId, { ...draft, photoInfo: withPlace(draft.photoInfo, draft.photos || e.photos),
+    ...(whole && draft.placeSet ? { place: next.place } : {}) });
   if (location.hash === '#/entry/' + encodeURIComponent(entryId)) {
-    const y = window.scrollY;
-    renderEntry(entryId);
-    window.scrollTo(0, y);
+    renderEntry(entryId, true);
   }
-  toast(spot ? 'Location saved' : 'Location removed');
+  done();
 }
 
 const placeActions = {
+  aboutPlace: el => aboutPlace(el.dataset.id),
   setPhotoPlace: el => choosePlace(el.dataset.id, el.dataset.place),
   setEntryPlace(el) {
     const e = entries.find(x => x.id === el.dataset.id);

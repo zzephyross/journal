@@ -5,8 +5,8 @@
 // With a password set, entries, photos and drafts are stored encrypted (see "Protection").
 
 const $ = (sel, el = document) => el.querySelector(sel);
-const view = $('#view');
-const topbar = $('#topbar');
+const app = $('#app');
+const view = $('#stage');
 const overlay = $('#overlay');
 
 const APP_ID = 'my-journal';
@@ -17,13 +17,7 @@ const BACKUP_REMIND_DAYS = 7;
 const LOCK_AFTER_MINUTES = 5;              // in the background
 const MIN_PASSWORD = 12;
 
-const MOODS = [
-  { v: 1, e: '😞', l: 'Awful' },
-  { v: 2, e: '😕', l: 'Bad' },
-  { v: 3, e: '😐', l: 'Okay' },
-  { v: 4, e: '🙂', l: 'Good' },
-  { v: 5, e: '😄', l: 'Great' },
-];
+const MOODS = ['Awful', 'Bad', 'Okay', 'Good', 'Great'].map((l, i) => ({ v: i + 1, l }));
 const moodOf = v => MOODS.find(m => m.v === v);
 
 const PROMPTS = [
@@ -44,7 +38,8 @@ const PROMPTS = [
 let entries = [];          // all entries, newest first
 let editor = null;         // the entry being written or edited
 let navCount = 0;          // how many pages we moved inside the app (for "back")
-const state = { query: '', calMonth: null, calDay: null, today: null, map: null };
+// calDay: the chosen day, calMonth: its month is open, trail: the list an entry was opened from
+const state = { query: '', calMonth: false, calDay: null, today: null, map: null, trail: null };
 
 // ---------------------------------------------------------------------
 // Small helpers
@@ -148,8 +143,8 @@ const DB = (() => {
         }
       };
       req.onblocked = () => {
-        view.innerHTML = `<div class="empty"><div class="empty-icon">🪟</div><b>Journal is open in another window</b>
-          <p class="muted">Please close the other window, so this one can finish the update.</p></div>`;
+        view.innerHTML = `<div class="empty"><h1>Journal is open in another window</h1>
+          <p>Please close the other window, so this one can finish the update.</p></div>`;
       };
       req.onsuccess = () => {
         const db = req.result;
@@ -350,41 +345,76 @@ function askPersist() {
 }
 
 // Photos: kept as image blobs; shown through temporary object URLs.
+const MAX_OPEN_PHOTOS = 120;
 const photoURLs = new Map();
 async function photoURL(id) {
   if (!photoURLs.has(id)) {
     const p = await DB.get('photos', id).catch(() => null);
     photoURLs.set(id, p ? URL.createObjectURL(p.blob) : '');
+    if (photoURLs.size > MAX_OPEN_PHOTOS) closeOldPhotos();
   }
   return photoURLs.get(id);
 }
-// Photos are opened only when they come close to the screen: a long journal has hundreds.
-let photoWatch = null;
-function hydratePhotos(root = view) {
-  const images = [...root.querySelectorAll('img[data-photo]:not([src])')];
-  if (!('IntersectionObserver' in window)) { showPhotos(images); return; }
-  if (!photoWatch) {
-    photoWatch = new IntersectionObserver(seen => {
+// Frees the memory of photos that were opened long ago and are not on screen.
+function closeOldPhotos() {
+  const used = new Set([...document.querySelectorAll('img[src]')].map(i => i.src));
+  const old = [...photoURLs].slice(0, -30).filter(([, url]) => !used.has(url));
+  for (const [id, url] of old.slice(0, 40)) { if (url) URL.revokeObjectURL(url); photoURLs.delete(id); }
+}
+
+// Lists and the calendar show small copies, otherwise many large photos would fill the memory.
+// They are made when needed and never stored.
+const THUMB_SIZE = 330;
+const thumbURLs = new Map();
+function thumbURL(id) {
+  if (!thumbURLs.has(id)) thumbURLs.set(id, makeThumb(id).catch(() => ''));
+  return thumbURLs.get(id);
+}
+async function makeThumb(id) {
+  const p = await DB.get('photos', id);
+  if (!p) return '';
+  const url = URL.createObjectURL(p.blob);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const scale = Math.min(1, THUMB_SIZE / Math.min(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(img.naturalWidth * scale);
+    canvas.height = Math.round(img.naturalHeight * scale);
+    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+    const small = await new Promise(res => canvas.toBlob(res, 'image/jpeg', 0.8));
+    canvas.width = canvas.height = 0; // gives the memory back at once
+    return small ? URL.createObjectURL(small) : '';
+  } finally { URL.revokeObjectURL(url); }
+}
+
+// Small copies are made only when they come close to the screen: a long journal has hundreds.
+const photoWatchers = new WeakMap();
+function hydratePhotos(root) {
+  const box = root.closest('.scroll') || root;
+  let watch = photoWatchers.get(box);
+  if (!watch) {
+    watch = new IntersectionObserver(seen => {
       const near = seen.filter(s => s.isIntersecting || !s.target.isConnected).map(s => s.target);
-      near.forEach(img => photoWatch.unobserve(img));
-      showPhotos(near.filter(img => img.isConnected));
-    }, { rootMargin: '800px 0px' });
+      near.forEach(img => watch.unobserve(img));
+      showPhotos(near);
+    }, { root: box, rootMargin: '700px 0px' });
+    photoWatchers.set(box, watch);
   }
-  // The cards beside the screen are ready before they are swiped in.
-  const beside = images.filter(img => img.classList.contains('memory-photo'));
-  showPhotos(beside);
-  images.filter(img => !beside.includes(img)).forEach(img => photoWatch.observe(img));
+  root.querySelectorAll('img[data-thumb]:not([src])').forEach(img => watch.observe(img));
 }
 async function showPhotos(images) {
   for (const img of images) {
+    if (!img.isConnected || img.src) continue;
+    const url = await (img.dataset.thumb ? thumbURL(img.dataset.thumb) : photoURL(img.dataset.photo));
     if (!img.isConnected) continue;
-    const url = await photoURL(img.dataset.photo);
     if (url) img.src = url;
-    else if (img.classList.contains('memory-photo')) img.remove(); // the coloured card stays
+    else if (img.dataset.gone === 'quiet') img.remove(); // the words or the day stay
     else {
-      const gone = document.createElement('div');
-      gone.className = 'photo-missing' + (img.classList.contains('thumb') ? ' thumb' : '');
-      gone.textContent = img.classList.contains('thumb') ? '?' : 'This photo is missing';
+      const gone = document.createElement('span');
+      gone.className = 'photo-missing';
+      gone.textContent = 'This photo is missing';
       img.replaceWith(gone);
     }
   }
@@ -393,7 +423,11 @@ function forgetPhoto(id) {
   const url = photoURLs.get(id);
   if (url) URL.revokeObjectURL(url);
   photoURLs.delete(id);
+  const small = thumbURLs.get(id);
+  thumbURLs.delete(id);
+  if (small) small.then(u => { if (u) URL.revokeObjectURL(u); });
 }
+const forgetPhotos = () => new Set([...photoURLs.keys(), ...thumbURLs.keys()]).forEach(forgetPhoto);
 
 // Read place and time from the original photo. This has to happen before the photo is
 // made smaller, because that removes all camera details from the picture itself.
@@ -490,59 +524,39 @@ async function shrinkImage(file, max = 1600) {
 // Router
 // ---------------------------------------------------------------------
 
-function setTop(left, title, right) {
-  topbar.innerHTML = `<div class="top-left">${left || ''}</div><h1>${esc(title)}</h1><div class="top-right">${right || ''}</div>`;
-}
+// Shows where we are: one of the four pages, or an entry or the editor, which have no tabs.
 function setTab(tab) {
-  document.querySelectorAll('#tabbar a').forEach(a => a.classList.toggle('active', a.dataset.tab === tab));
-  document.body.classList.toggle('editing', tab === 'editor');
-  document.body.classList.toggle('no-fab', tab !== 'journal');
+  document.querySelectorAll('#nav a').forEach(a => {
+    if (a.dataset.tab === tab) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+  });
+  app.classList.toggle('editing', tab === 'editor');
+  view.inert = $('#nav').inert = tab === 'entry';
 }
 
-function render() {
+let stageKey = ''; // what the page behind an open entry shows
+// keep: coming back from an entry, the page behind it stays as it was, with its scroll position.
+function render(keep = false) {
   if (locked) { renderLock(); return; }
-  const [name = '', a = '', ] = location.hash.replace(/^#\/?/, '').split('/');
-  window.scrollTo(0, 0);
+  const [name = '', a = ''] = location.hash.replace(/^#\/?/, '').split('/');
   if (!['new', 'edit', 'draft'].includes(name)) editor = null;
-  // A new day has started since the last page: the calendar goes back to today.
+  closeViewer();
+  // A new day has started since the last page: the calendar goes back to the newest day.
   const today = dayKey(new Date());
-  if (state.today !== today) { state.today = today; state.calMonth = null; state.calDay = null; }
-  if (name === 'calendar') renderCalendar();
+  if (state.today !== today) { state.today = today; state.calMonth = false; state.calDay = null; }
+  if (name === 'entry') { renderEntry(decodeURIComponent(a)); return; }
+  closeEntry();
+  const key = [location.hash, today, ...entries.map(e => e.id + e.updated), ...listDrafts().map(d => d.key)].join();
+  if (keep === true && key === stageKey && ['calendar', 'map', 'find'].includes(name)
+    && (name !== 'find' || ($('#q') && $('#q').value === state.query))) { setTab({ calendar: 'days', map: 'places', find: 'find' }[name]); return; }
+  stageKey = key;
+  waiting = null;
+  if (name === 'calendar') renderDays();
   else if (name === 'map') renderMap();
-  else if (name === 'settings') renderSettings();
-  else if (name === 'entry') renderEntry(decodeURIComponent(a));
+  else if (name === 'find' || name === 'settings') renderFind();
   else if (name === 'new') renderEditor(null, a);
   else if (name === 'draft') renderEditor(null, '', decodeURIComponent(a));
   else if (name === 'edit') renderEditor(decodeURIComponent(a));
-  else renderTimeline();
-}
-
-// ---------------------------------------------------------------------
-// Journal (timeline)
-// ---------------------------------------------------------------------
-
-function entryCard(e) {
-  const d = new Date(e.date);
-  const { title, body } = splitTitle(e);
-  const m = moodOf(e.mood);
-  const meta = [fmtTime(d), m ? m.e : '', e.tags.map(t => '#' + esc(t)).join(' ')].filter(Boolean).join(' · ');
-  return `<a class="card entry" href="#/entry/${encodeURIComponent(e.id)}">
-    <div class="day"><b>${d.getDate()}</b><span>${fmt(d, { weekday: 'short' })}</span></div>
-    <div class="body">
-      <div class="etitle">${esc(title)}</div>
-      ${body ? `<div class="snippet">${esc(body.slice(0, 240))}</div>` : ''}
-      <div class="meta">${meta}</div>
-    </div>
-    ${e.photos.length ? `<img class="thumb" data-photo="${esc(e.photos[0])}" alt="">` : ''}
-  </a>`;
-}
-
-function matches(e, q) {
-  if (q.startsWith('#')) {
-    const t = q.slice(1);
-    return e.tags.some(tag => tag.toLowerCase().startsWith(t));
-  }
-  return `${e.title}\n${e.text}\n${e.tags.join(' ')}`.toLowerCase().includes(q);
+  else renderToday(makeEditor(null, today), false);
 }
 
 // Entries written or edited after the last backup.
@@ -552,186 +566,9 @@ function changedSinceBackup() {
     || (e.origin && new Date(e.origin.imported) > new Date(last))).length : entries.length;
 }
 
-function backupBanner() {
-  if (!entries.length) return '';
-  const last = storageGet(LAST_BACKUP_KEY);
-  const days = last ? Math.floor((Date.now() - new Date(last)) / 86400000) : null;
-  const changed = changedSinceBackup();
-  if (days !== null && (days < BACKUP_REMIND_DAYS || !changed)) return '';
-  const text = days === null ? 'You have not saved a backup yet.'
-    : `Your last backup was ${days} days ago. ${plural(changed, 'entry is', 'entries are')} not in it.`;
-  return `<div class="banner warn"><b>Keep your journal safe</b>
-    <span class="small">${text} Your journal exists only on this device.</span>
-    <button class="primary" data-action="backup">Save a backup now</button></div>`;
-}
-
-function protectBanner() {
-  const warn = unreadable ? `<div class="banner warn"><b>${plural(unreadable, 'entry', 'entries')} could not be opened</b>
-    <span class="small">The stored data is damaged. Nothing was deleted. Keep your older backups: restoring one can bring the text back.</span></div>` : '';
-  if (session || !crypto.subtle) return warn;
-  return `${warn}<div class="banner"><b>Lock your journal</b>
-    <span class="small">Set a password, so nobody else can read your entries and photos.</span>
-    <button class="primary" data-action="protect">Set a password</button></div>`;
-}
-
-// Writing that was started but not saved.
-function unfinished() {
-  const rows = listDrafts().map(d => {
-    const name = d.title.trim() || d.text.trim().split('\n')[0]
-      || (d.photos.length ? plural(d.photos.length, 'photo', 'photos') : 'No text yet');
-    const href = d.key.startsWith('new:') ? '#/draft/' : '#/edit/';
-    return `<a class="memory" href="${href}${encodeURIComponent(d.key)}">${esc(name.slice(0, 80))}
-      <span>· ${d.key.startsWith('new:') ? '' : 'edit of '}${fmt(d.date, { day: 'numeric', month: 'short', year: 'numeric' })}</span></a>`;
-  }).join('');
-  return rows ? `<div class="banner"><b>Not saved yet – tap to continue</b>${rows}</div>` : '';
-}
-
-function onThisDay() {
-  const today = new Date();
-  const md = dayKey(today).slice(5);
-  const year = today.getFullYear();
-  const old = entries.filter(e => dayKey(e.date).slice(5) === md && new Date(e.date).getFullYear() < year);
-  if (!old.length) return '';
-  const cards = old.map(e => {
-    const ago = year - new Date(e.date).getFullYear();
-    const { title, body } = splitTitle(e);
-    const town = e.place ? e.place.city || e.place.name || '' : '';
-    // Without any text, the place says more than the word "Photo".
-    const named = e.title.trim() || e.text.trim();
-    const more = [new Date(e.date).getFullYear(), named ? town : '',
-      e.photos.length > 1 ? plural(e.photos.length, 'photo', 'photos') : ''].filter(Boolean).join(' · ');
-    return `<a class="memory-card${e.photos.length ? '' : ' plain'}" href="#/entry/${encodeURIComponent(e.id)}">
-      ${e.photos.length ? `<img class="memory-photo" data-photo="${esc(e.photos[0])}" alt="">` : ''}
-      <span class="memory-ago">${plural(ago, 'year', 'years')} ago</span>
-      <span class="memory-text">
-        <b>${esc(named ? title : town || title)}</b>
-        ${body && !e.photos.length ? `<span class="memory-body">${esc(body.slice(0, 240))}</span>` : ''}
-        <small>${esc(more)}</small>
-      </span></a>`;
-  }).join('');
-  return `<section class="memories" aria-label="On this day">
-    <div class="memories-head"><b>On this day</b><span>${fmt(today, { day: 'numeric', month: 'long' })}</span></div>
-    <div class="memory-row${old.length === 1 ? ' single' : ''}">${cards}</div></section>`;
-}
-
-function renderTimeline() {
-  setTab('journal');
-  setTop('', 'Journal', '');
-  view.innerHTML = `
-    <div class="search"><input type="search" id="q" placeholder="Search, or #tag" value="${esc(state.query)}" autocomplete="off"></div>
-    <div id="extras"></div>
-    <div id="list"></div>`;
-  $('#q').addEventListener('input', ev => { state.query = ev.target.value; renderList(); });
-  renderList();
-}
-
-function renderList() {
-  const q = state.query.trim().toLowerCase();
-  $('#extras').innerHTML = q ? '' : unfinished() + protectBanner() + backupBanner() + onThisDay();
-  const list = q ? entries.filter(e => matches(e, q)) : entries;
-  let html = '';
-  if (!entries.length) {
-    html = `<div class="empty"><div class="empty-icon">📖</div>
-      <b>Your journal is empty</b><p class="muted">Tap + to write your first entry.<br>Everything stays on this device.</p></div>`;
-  } else if (!list.length) {
-    html = `<div class="empty"><div class="empty-icon">🔍</div><p class="muted">No entries match “${esc(state.query)}”.</p></div>`;
-  } else {
-    let month = '';
-    for (const e of list) {
-      const m = fmt(e.date, { month: 'long', year: 'numeric' });
-      if (m !== month) { html += `<div class="month">${m}</div>`; month = m; }
-      html += entryCard(e);
-    }
-  }
-  $('#list').innerHTML = html;
-  hydratePhotos();
-}
-
 // ---------------------------------------------------------------------
-// Single entry
+// Deleting an entry
 // ---------------------------------------------------------------------
-
-function renderEntry(id) {
-  const e = entries.find(x => x.id === id);
-  if (!e) { location.replace('#/'); return; }
-  setTab('entry');
-  setTop(`<button class="tb" data-action="back">‹ Back</button>`, '',
-    `<a class="tb bold" href="#/edit/${encodeURIComponent(e.id)}">Edit</a>`);
-  const m = moodOf(e.mood);
-  const photos = e.photos.length
-    ? `<div class="photos ${e.photos.length === 1 ? 'one' : ''}">${e.photos.map(p =>
-      `<img data-photo="${esc(p)}" data-action="viewPhoto" alt="">`).join('')}</div>` : '';
-  view.innerHTML = `
-    <article class="card full">
-      <div class="edate">${fmtLong(e.date)} · ${fmtTime(e.date)}</div>
-      ${entryPlaceButton(e)}
-      ${e.title ? `<h2>${esc(e.title)}</h2>` : ''}
-      ${m ? `<span class="mood-chip">${m.e} ${m.l}</span>` : ''}
-      ${photos}
-      ${e.text ? `<div class="etext">${esc(e.text)}</div>` : ''}
-      ${e.tags.length ? `<div class="tags">${e.tags.map(t =>
-        `<button class="tag" data-action="tag" data-tag="${esc(t)}">#${esc(t)}</button>`).join('')}</div>` : ''}
-    </article>
-    ${entryPlace(e)}${placeLine(e)}${mapButton(e)}${streetMapLine(e)}${videoLine(e)}
-    <p class="section-foot">${wordCount(e.title + ' ' + e.text)} words${e.updated && e.updated !== e.created
-      ? ` · edited ${fmt(e.updated, { day: 'numeric', month: 'short', year: 'numeric' })}` : ''}</p>
-    <button class="danger-btn" data-action="deleteEntry" data-id="${esc(e.id)}">Delete entry</button>`;
-  hydratePhotos();
-  nameEntryPlace(e);
-}
-
-// The exact place, if more is known than the town below the date.
-function entryPlace(e) {
-  const p = e.place;
-  if (!p || !p.name || !p.city || p.name === p.city) return '';
-  const names = [...new Set([p.name, p.city, p.country].filter(Boolean))];
-  return `<p class="section-foot">📍 ${esc(names.join(', ') || formatPlace(p))}</p>`;
-}
-function mapButton(e) {
-  return e.place || placedPhotos(e).length
-    ? `<button class="tb map-open" data-action="showOnMap" data-id="${esc(e.id)}">Show on my map</button>` : '';
-}
-function streetMapLine(e) {
-  return e.place ? `${streetMapLink(e.place, 'tb map-open')}<p class="section-foot street-note">${STREET_MAP_NOTE}</p>` : '';
-}
-function videoLine(e) {
-  if (!e.videos.length) return '';
-  const length = s => `${Math.floor(s / 60)}:${pad(Math.round(s) % 60)}`;
-  return `<p class="section-foot">🎬 ${plural(e.videos.length, 'video', 'videos')} (${e.videos.map(v => length(v.seconds)).join(', ')}).
-    Videos are not in Journal yet. Please keep your Day One files.</p>`;
-}
-
-function placeLine(e) {
-  const n = placedPhotos(e).length, all = e.photos.length;
-  if (!all) return '';
-  return `<p class="section-foot">${n && n < all ? `${n} of ${all} photos have a location. ` : ''}Tap a photo to ${
-    n ? 'see or change where it was taken' : 'add where it was taken'}.</p>`;
-}
-const formatPlace = ({ lat, lon }) =>
-  `${Math.abs(lat).toFixed(4)}° ${lat < 0 ? 'S' : 'N'}, ${Math.abs(lon).toFixed(4)}° ${lon < 0 ? 'W' : 'E'}`;
-
-// Opens one place on openstreetmap.org, with streets. Nothing is sent before the link is tapped.
-const STREET_MAP_NOTE = '“Show streets” sends this one place to OpenStreetMap.';
-function streetMapLink({ lat, lon }, look) {
-  const at = [lat, lon].map(n => Number(n).toFixed(5)); // about one metre
-  return `<a class="${look}" href="https://www.openstreetmap.org/?mlat=${at[0]}&amp;mlon=${at[1]}#map=17/${at[0]}/${at[1]}" target="_blank" rel="noopener noreferrer">Show streets</a>`;
-}
-
-// Where and when a photo was taken, shown below the opened photo.
-function photoCaption(id) {
-  const e = entries.find(x => x.photos.includes(id));
-  const info = (e && e.photoInfo[id]) || {};
-  const placed = 'lat' in info;
-  // The time is shown as it was at the place of the photo, so the time zone is left out.
-  const taken = info.taken ? fmt(info.taken.slice(0, 19), { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
-  return `<div class="caption">
-    ${taken ? `<div>${taken}</div>` : ''}
-    <div>${placed ? `📍 <span id="caption-place">${formatPlace(info)}</span>` : 'No location saved'}</div>
-    ${placed ? `${streetMapLink(info, 'map-link')}
-      <small>${STREET_MAP_NOTE}</small>` : ''}
-    ${e ? `<button class="map-link" data-action="setPhotoPlace" data-id="${esc(e.id)}" data-place="${esc(id)}">${placed ? 'Change location' : 'Add location'}</button>` : ''}
-  </div>`;
-}
 
 async function deleteEntry(id) {
   const e = entries.find(x => x.id === id);
@@ -807,10 +644,11 @@ function draftForDay(day) {
 }
 
 function saveDraft(ed = editor) {
-  const { session, id, date, title, text, mood, tags, photos, photoInfo } = ed;
+  const { session, id, date, title, text, mood, tags, photos, photoInfo, place, placeSet } = ed;
   if (ed.isNew && !ed.loading && !hasContent(ed)) { if (drafts.has(ed.key)) storeDraft(ed.key, null); return; }
   storeDraft(ed.key, {
-    session, id, date: date || ed.startDate, title, text, mood, tags, photos, photoInfo, added: [...ed.added], removed: [...ed.removed],
+    session, id, date: date || ed.startDate, title, text, mood, tags, photos, photoInfo,
+    added: [...ed.added], removed: [...ed.removed], ...(placeSet ? { place, placeSet } : {}),
   });
 }
 // Earlier versions kept drafts in the browser's simple storage, which cannot be encrypted.
@@ -836,96 +674,58 @@ async function moveOldDrafts() {
 let photoWork = Promise.resolve();   // photos that are still being prepared
 const closedSessions = new Set();    // editors that were saved or cancelled
 
+// The entry to write on: an existing one, an unfinished draft, or a new one for a certain day.
+function makeEditor(existing, dayParam, draftKey) {
+  let date = new Date();
+  if (!existing && /^\d{4}-\d{2}-\d{2}$/.test(dayParam || '')) {
+    const [y, mo, d] = dayParam.split('-').map(Number);
+    date = new Date(y, mo - 1, d, date.getHours(), date.getMinutes());
+  }
+  // Bring back what was not saved last time, but only if it belongs to this day or entry.
+  const draft = existing ? readDraft(existing.id) : draftKey ? readDraft(draftKey) : draftForDay(dayKey(date));
+  if (draftKey && !draft) return null;
+
+  const src = existing || { id: newId(), date: date.toISOString(), title: '', text: '', mood: null, tags: [], photos: [] };
+  const session = newId();
+  const ed = {
+    routeKey: location.hash, key: existing ? existing.id : 'new:' + session, session, saving: false, loading: 0,
+    id: src.id, isNew: !existing, created: existing ? existing.created : null, draftKey: draft ? draft.key : null,
+    date: toLocalInput(src.date), startDate: toLocalInput(src.date), title: src.title, text: src.text, mood: src.mood,
+    tags: src.tags.join(', '), photos: [...src.photos], photoInfo: { ...src.photoInfo }, place: src.place || null, placeSet: false,
+    added: new Set(), removed: new Set(), dirty: false,
+  };
+  if (draft) {
+    Object.assign(ed, {
+      key: draft.key, date: draft.date, title: draft.title, text: draft.text, mood: draft.mood, tags: draft.tags, dirty: true,
+      added: new Set(draft.added), removed: new Set(draft.removed),
+    });
+    if (draft.session) ed.session = draft.session;
+    if (!existing) { ed.startDate = draft.date; if (draft.id) ed.id = draft.id; }
+    if (draft.photos) ed.photos = [...draft.photos];
+    if (draft.photoInfo) ed.photoInfo = { ...draft.photoInfo };
+    if (draft.placeSet) { ed.placeSet = true; ed.place = cleanPlace(draft.place); }
+  }
+  return ed;
+}
+
 function renderEditor(id, dayParam, draftKey) {
   const existing = id ? entries.find(x => x.id === id) : null;
   if (id && !existing) { location.replace('#/'); return; }
-
-  const routeKey = location.hash;
-  if (!editor || editor.routeKey !== routeKey) {
-    let date = new Date();
-    if (!existing && /^\d{4}-\d{2}-\d{2}$/.test(dayParam || '')) {
-      const [y, mo, d] = dayParam.split('-').map(Number);
-      date = new Date(y, mo - 1, d, date.getHours(), date.getMinutes());
-    }
-    // Bring back what was not saved last time, but only if it belongs to this day or entry.
-    const draft = existing ? readDraft(existing.id) : draftKey ? readDraft(draftKey) : draftForDay(dayKey(date));
-    if (draftKey && !draft) { location.replace('#/'); return; }
-
-    const src = existing || { id: newId(), date: date.toISOString(), title: '', text: '', mood: null, tags: [], photos: [] };
-    const session = newId();
-    editor = {
-      routeKey, key: existing ? existing.id : 'new:' + session, session, saving: false, loading: 0,
-      id: src.id, isNew: !existing, created: existing ? existing.created : null,
-      date: toLocalInput(src.date), startDate: toLocalInput(src.date), title: src.title, text: src.text, mood: src.mood,
-      tags: src.tags.join(', '), photos: [...src.photos], photoInfo: { ...src.photoInfo },
-      added: new Set(), removed: new Set(), dirty: false,
-    };
-    if (draft) {
-      Object.assign(editor, {
-        key: draft.key, date: draft.date, title: draft.title, text: draft.text, mood: draft.mood, tags: draft.tags, dirty: true,
-        added: new Set(draft.added), removed: new Set(draft.removed),
-      });
-      if (draft.session) editor.session = draft.session;
-      if (!existing) { editor.startDate = draft.date; if (draft.id) editor.id = draft.id; }
-      if (draft.photos) editor.photos = [...draft.photos];
-      if (draft.photoInfo) editor.photoInfo = { ...draft.photoInfo };
-      setTimeout(() => toast('Your unsaved entry was restored'), 300);
-    }
+  if (!editor || editor.routeKey !== location.hash) {
+    editor = makeEditor(existing, dayParam, draftKey);
+    if (!editor) { location.replace('#/'); return; }
+    if (editor.draftKey) setTimeout(() => toast('Your unsaved text is back'), 300);
   }
-
-  setTab('editor');
-  setTop(`<button class="tb" data-action="cancelEdit">Cancel</button>`,
-    editor.isNew ? 'New Entry' : 'Edit Entry',
-    `<button class="tb bold" data-action="saveEntry">Save</button>`);
-
-  view.innerHTML = `
-    <div class="card editor">
-      <input type="datetime-local" class="ed-date" id="ed-date" value="${esc(editor.date)}">
-      <div class="moods">${MOODS.map(m =>
-        `<button type="button" data-action="mood" data-mood="${m.v}" class="${editor.mood === m.v ? 'on' : ''}">${m.e}<small>${m.l}</small></button>`).join('')}</div>
-      <input class="ed-title" id="ed-title" placeholder="Title (optional)" value="${esc(editor.title)}">
-      <textarea id="ed-text" placeholder="${esc(PROMPTS[0])}">${esc(editor.text)}</textarea>
-      <div class="ed-photos" id="ed-photos"></div>
-      <div class="ed-place" id="ed-place" hidden>
-        <button type="button" data-action="placeHere">📍 Use my current location</button>
-        For photos you have just taken here. For photos from your library, tap Options in the photo picker and turn on Location.
-        You can also choose a place after saving: tap the photo.
-      </div>
-      <div class="ed-tools">
-        <label>📷 Add photos<input type="file" id="ed-file" accept="image/*" multiple hidden></label>
-        <button type="button" data-action="prompt">💡 Give me an idea</button>
-      </div>
-      <input class="ed-tags" id="ed-tags" placeholder="Tags, separated by commas (e.g. family, travel)" value="${esc(editor.tags)}">
-    </div>`;
-
-  const text = $('#ed-text');
-  const grow = () => { text.style.height = 'auto'; text.style.height = text.scrollHeight + 'px'; };
-  text.addEventListener('input', grow);
-  grow();
-  for (const el of view.querySelectorAll('input:not([type=file]), textarea')) {
-    el.addEventListener('input', () => { readEditor(); editor.dirty = true; saveDraft(); });
-  }
-  $('#ed-file').addEventListener('change', addPhotos);
-  renderEditorPhotos();
-  if (editor.isNew && !editor.text) text.focus();
+  renderToday(editor, true);
 }
 
 function readEditor() {
   if (!editor) return;
-  editor.date = $('#ed-date').value;
-  editor.title = $('#ed-title').value;
-  editor.text = $('#ed-text').value;
-  editor.tags = $('#ed-tags').value;
-}
-
-function renderEditorPhotos() {
-  const box = $('#ed-photos');
-  const hasPlace = p => editor.photoInfo[p] && 'lat' in editor.photoInfo[p];
-  box.innerHTML = editor.photos.map(p =>
-    `<div><img data-photo="${esc(p)}" alt="">${hasPlace(p) ? '<span class="pin" title="Location saved">📍</span>' : ''}<button type="button" data-action="removePhoto" data-id="${esc(p)}" aria-label="Remove photo">✕</button></div>`).join('');
-  const added = editor.photos.filter(p => editor.added.has(p));
-  $('#ed-place').hidden = !added.some(p => !hasPlace(p));
-  hydratePhotos(box);
+  const value = (id, old) => ($(id) ? $(id).value : old); // date and tags are only there while "More" is open
+  editor.date = value('#ed-date', editor.date);
+  editor.title = value('#ed-title', editor.title);
+  editor.text = value('#ed-text', editor.text);
+  editor.tags = value('#ed-tags', editor.tags);
 }
 
 function addPhotos(ev) {
@@ -941,7 +741,9 @@ function addPhotos(ev) {
   photoWork = photoWork.then(() => storePhotos(ed, files)).finally(() => {
     const live = editor && editor.key === ed.key ? editor : ed;
     ed.loading--;
-    if (!closedSessions.has(ed.session)) saveDraft(live);
+    if (closedSessions.has(ed.session)) return;
+    saveDraft(live);
+    if (!editor && waiting) render(); // today's page shows the new photos
   });
 }
 
@@ -986,12 +788,11 @@ async function placeHere(button) {
     saveDraft(ed);
     renderEditorPhotos();
     toast('Location added');
+    closeSheet();
   } catch (e) {
     if (editor !== ed) return;
     alert(e.message);
-  } finally {
-    button.disabled = false;
-    button.textContent = '📍 Use my current location';
+    if (button.isConnected) moreSheet();
   }
 }
 
@@ -1019,13 +820,15 @@ async function saveEntry() {
     if (editor === ed) readEditor();
     if (!ed.title.trim() && !ed.text.trim() && !ed.photos.length) {
       ed.saving = false;
-      toast('Add some text or a photo first');
+      toast('Write something or add a photo first');
       return;
     }
     let date = new Date(ed.date);
     if (isNaN(date)) date = new Date(ed.startDate); // date field was cleared: keep the day it was opened with
     const now = new Date().toISOString();
-    const { place, videos, origin } = entries.find(x => x.id === ed.id) || {}; // not editable here
+    const stored = entries.find(x => x.id === ed.id) || {};
+    const { videos, origin } = stored; // not editable here
+    const place = ed.placeSet ? ed.place : stored.place;
     const entry = normalize({
       place, videos, origin,
       id: ed.id, date: date.toISOString(), title: ed.title.trim(), text: ed.text.replace(/\s+$/, ''),
@@ -1053,11 +856,24 @@ async function saveEntry() {
   else goBack();
 }
 
+// Leaves the editor. What was written stays as a draft.
+function closeEditor() {
+  const ed = editor;
+  if (!ed || ed.saving) return;
+  readEditor();
+  if (ed.dirty) saveDraft(ed);
+  if (document.activeElement) document.activeElement.blur();
+  const kept = ed.dirty && (!ed.isNew || hasContent(ed));
+  editor = null;
+  goBack();
+  if (kept) toast('Kept. You can go on writing any time.');
+}
+
 async function cancelEdit() {
   const ed = editor;
   if (!ed || ed.saving) return;
   readEditor();
-  if (ed.dirty && !confirm('Discard your changes?')) return;
+  if (ed.dirty && !confirm(ed.isNew ? 'Discard this entry?' : 'Discard your changes?')) return;
   closedSessions.add(ed.session);
   storeDraft(ed.key, null);
   editor = null;
@@ -1066,142 +882,8 @@ async function cancelEdit() {
 }
 
 // ---------------------------------------------------------------------
-// Calendar
-// ---------------------------------------------------------------------
-
-function streakDays(byDay) {
-  const d = new Date();
-  if (!byDay.has(dayKey(d))) d.setDate(d.getDate() - 1);
-  let n = 0;
-  while (byDay.has(dayKey(d))) { n++; d.setDate(d.getDate() - 1); }
-  return n;
-}
-
-function renderCalendar() {
-  setTab('calendar');
-  const now = new Date();
-  if (!state.calMonth) state.calMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-  if (!state.calDay) state.calDay = dayKey(now);
-  const m = state.calMonth;
-  const byDay = new Map();
-  for (const e of entries) {
-    const k = dayKey(e.date);
-    if (!byDay.has(k)) byDay.set(k, []);
-    byDay.get(k).push(e);
-  }
-  setTop(`<button class="tb big" data-action="month" data-step="-1" aria-label="Previous month">‹</button>`,
-    fmt(m, { month: 'long', year: 'numeric' }),
-    `<button class="tb big" data-action="month" data-step="1" aria-label="Next month">›</button>`);
-
-  const offset = (m.getDay() + 6) % 7; // weeks start on Monday
-  const days = new Date(m.getFullYear(), m.getMonth() + 1, 0).getDate();
-  const today = dayKey(now);
-  let grid = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map(w => `<div class="wd">${w}</div>`).join('');
-  grid += '<div></div>'.repeat(offset);
-  for (let d = 1; d <= days; d++) {
-    const k = `${m.getFullYear()}-${pad(m.getMonth() + 1)}-${pad(d)}`;
-    const cls = [byDay.has(k) && 'has', k === today && 'today', k === state.calDay && 'sel'].filter(Boolean).join(' ');
-    grid += `<button class="${cls}" data-action="pickDay" data-day="${k}">${d}</button>`;
-  }
-
-  const sel = byDay.get(state.calDay) || [];
-  const [sy, sm, sd] = state.calDay.split('-').map(Number);
-  const selDate = new Date(sy, sm - 1, sd);
-  view.innerHTML = `
-    <div class="stats">
-      <div class="card stat"><b>${streakDays(byDay)}</b><span>day streak</span></div>
-      <div class="card stat"><b>${byDay.size}</b><span>days written</span></div>
-      <div class="card stat"><b>${entries.length}</b><span>entries</span></div>
-    </div>
-    <div class="card cal"><div class="cal-grid">${grid}</div></div>
-    <div class="day-head"><span>${fmt(selDate, { weekday: 'long', day: 'numeric', month: 'long' })}</span>
-      ${state.calDay === today ? '' : '<button class="tb" data-action="calToday">Today</button>'}</div>
-    <a class="primary day-write" href="#/new/${state.calDay}">${draftForDay(state.calDay) ? 'Continue your unsaved entry'
-      : `${sel.length ? 'Add another' : 'Write'} for ${state.calDay === today ? 'today' : fmt(selDate, { day: 'numeric', month: 'long' })}`}</a>
-    ${sel.length ? sel.map(entryCard).join('') : '<p class="muted center small">No entry on this day.</p>'}`;
-  hydratePhotos();
-}
-
-// ---------------------------------------------------------------------
 // Backup & restore (optionally locked with a password)
 // ---------------------------------------------------------------------
-
-async function renderSettings() {
-  setTab('settings');
-  setTop('', 'Backup', '');
-  const stored = new Set(await DB.keys('photos'));
-  const refs = entries.flatMap(e => e.photos);
-  const photoCount = refs.filter(p => stored.has(p)).length;
-  const missing = refs.length - photoCount;
-  const changed = changedSinceBackup();
-  const record = await backupRecord();
-  const inBackup = new Set(record.packs.flatMap(p => p.photos));
-  const newPhotos = new Set(refs.filter(p => stored.has(p) && !inBackup.has(p))).size;
-  const words = entries.reduce((n, e) => n + wordCount(e.title + ' ' + e.text), 0);
-  const last = storageGet(LAST_BACKUP_KEY);
-  const persisted = navigator.storage && navigator.storage.persisted ? await navigator.storage.persisted().catch(() => false) : false;
-  const first = entries.length ? entries[entries.length - 1] : null;
-  if (location.hash !== '#/settings') return; // the user moved on while we were counting
-
-  view.innerHTML = `
-    <div class="section-head">Your journal</div>
-    <div class="card">
-      <div class="row"><span class="grow">Entries</span><span class="value">${entries.length}</span></div>
-      <div class="row"><span class="grow">Photos</span><span class="value">${photoCount}${missing ? ` (${missing} missing)` : ''}</span></div>
-      <div class="row"><span class="grow">Words written</span><span class="value">${words.toLocaleString('en-GB')}</span></div>
-      ${first ? `<div class="row"><span class="grow">Writing since</span><span class="value">${fmt(first.date, { day: 'numeric', month: 'short', year: 'numeric' })}</span></div>` : ''}
-    </div>
-
-    <div class="section-head">Backup</div>
-    <div class="card">
-      <button class="row action" data-action="backup">⬆︎ Save a backup</button>
-      <label class="row action">⬇︎ Restore from backup files<input type="file" id="restore-file" multiple hidden></label>
-      ${record.packs.length ? '<button class="row action" data-action="backupAll">↻ Save all photos again</button>' : ''}
-    </div>
-    <p class="section-foot">${last
-      ? `Last backup: ${fmtLong(last)}, ${fmtTime(last)}. ${changed ? `${plural(changed, 'entry has', 'entries have')} been added or edited since.` : 'Nothing was added or edited since.'}`
-      : 'You have not saved a backup on this device yet.'}<br>
-      ${newPhotos ? `${plural(newPhotos, 'photo is', 'photos are')} not in a backup yet.<br>` : ''}
-      A backup has one text file with all entries, and photo files with only the photos that are new.
-      <b>Keep all photo files:</b> each one has different photos. Of the text files, the newest is enough.
-      Store them outside this device, and check that they arrived. ${session
-      ? 'They are locked with your journal password.' : 'Without a password, anyone who gets the files can read them.'}
-      Restoring never removes entries, and the newer version of an entry is kept.</p>
-
-    <div class="section-head">Import</div>
-    <div class="card">
-      <label class="row action">📥 Import from Day One<input type="file" id="dayone-file" accept=".zip,application/zip" multiple hidden></label>
-    </div>
-    <p class="section-foot">Choose the JSON export files (.zip) from Day One, best on a computer. Nothing is uploaded, and your files are not changed.
-      Entries that are already here are not imported twice.</p>
-
-    <div class="section-head">Protection</div>
-    <div class="card">${session ? `
-      <button class="row action" data-action="lock">🔒 Lock now</button>
-      <button class="row action" data-action="changePassword">Change password</button>` : crypto.subtle ? `
-      <button class="row action" data-action="protect">🔒 Set a password</button>` : ''}
-      <div class="row small">${session
-        ? `Your entries, photos and drafts are stored encrypted on this device and are not sent to any server.
-           The app locks when it is closed, and after ${LOCK_AFTER_MINUTES} minutes in the background.`
-        : `Your journal is stored on this device, in this app. It is not sent to any server.
-           It is not locked yet: anyone who can use this device unlocked can read it.`}</div>
-    </div>
-    ${session ? '<p class="section-foot">If you forget the password, nobody can open your journal or its locked backups.</p>' : ''}
-    <p class="section-foot">⚠️ Deleting the app icon or clearing the website data deletes the journal.
-      Without a backup it cannot be brought back. Updates install themselves.<br>
-      Protected from automatic clean-up by the browser: ${persisted ? 'yes' : 'no'}.</p>`;
-
-  $('#restore-file').addEventListener('change', ev => {
-    const files = [...ev.target.files];
-    ev.target.value = '';
-    if (files.length) whileBusy(restoreFiles)(files);
-  });
-  $('#dayone-file').addEventListener('change', ev => {
-    const files = [...ev.target.files];
-    ev.target.value = '';
-    if (files.length) whileBusy(importDayOne)(files);
-  });
-}
 
 // Converting between binary data and text (base64) for the backup file.
 const blobToDataURL = blob => new Promise((resolve, reject) => {
@@ -1239,8 +921,7 @@ function closeSheet() {
   if (sheetClosed) { const tell = sheetClosed; sheetClosed = null; tell(); }
 }
 overlay.addEventListener('click', ev => {
-  if (ev.target.closest('.caption')) return; // the map link and the text stay usable
-  if (ev.target === overlay || overlay.classList.contains('viewer')) closeSheet();
+  if (ev.target === overlay) closeSheet();
 });
 
 function askBackupPassword() {
@@ -1421,8 +1102,8 @@ async function backupStep(job) {
       · ${session ? 'locked with your journal password' : job.lock ? 'locked with your password' : 'not locked'}</p>
     ${last ? '' : job.todo.length ? `<p>${plural(job.todo.length, 'more photo follows', 'more photos follow')}. You can stop at any time and continue later.</p>`
       : '<p><b>One more step:</b> the text file with all your entries comes next. Without it, the photos cannot be restored.</p>'}
-    ${last && job.missing ? `<p>⚠️ ${plural(job.missing, 'photo is', 'photos are')} missing on this device and not in this backup. Keep your older backups.</p>` : ''}
-    ${last && job.failed ? `<p>⚠️ ${plural(job.failed, 'entry', 'entries')} could not be opened and ${job.failed === 1 ? 'is' : 'are'} not in this backup. Keep your older backups.</p>` : ''}
+    ${last && job.missing ? `<p class="stop">${plural(job.missing, 'photo is', 'photos are')} missing on this device and not in this backup. Keep your older backups.</p>` : ''}
+    ${last && job.failed ? `<p class="stop">${plural(job.failed, 'entry', 'entries')} could not be opened and ${job.failed === 1 ? 'is' : 'are'} not in this backup. Keep your older backups.</p>` : ''}
     ${unsaved ? `<p>${plural(unsaved, 'unsaved draft is', 'unsaved drafts are')} not included.</p>` : ''}
     <p>Save everything in one private folder outside this device, for example in Proton Drive.
       ${packs.length ? '<b>Keep the older photo files</b>, each one has different photos.' : ''}</p>
@@ -1651,14 +1332,14 @@ async function restorePacks(files) {
   } catch (e) {
     alert(`Restoring stopped: ${e && e.message ? e.message : e}\n\nWhat was restored so far is kept. You can start again with the same files.`);
   }
-  [...photoURLs.keys()].forEach(forgetPhoto);
+  forgetPhotos();
   await loadEntries();
   askPersist();
   render();
   openSheet(`<h3>${wanted.size || broken.length ? 'Restored, but not complete' : 'Backup restored'}</h3>
     <p>${plural(use.length, 'entry', 'entries')} and ${plural(n, 'photo', 'photos')} restored.</p>
-    ${broken.length ? `<p>⚠️ Damaged photo files: ${esc([...new Set(broken)].join(', '))}</p>` : ''}
-    ${wanted.size ? `<p>⚠️ ${plural(wanted.size, 'photo is', 'photos are')} still missing. You can restore them later.${esc(whereAre(wanted, [...before, ...infos]))}</p>` : ''}
+    ${broken.length ? `<p class="stop">Damaged photo files: ${esc([...new Set(broken)].join(', '))}</p>` : ''}
+    ${wanted.size ? `<p class="stop">${plural(wanted.size, 'photo is', 'photos are')} still missing. You can restore them later.${esc(whereAre(wanted, [...before, ...infos]))}</p>` : ''}
     <button class="primary" data-action="closeSheet">Done</button>`);
 }
 // Names the photo files that hold the missing photos.
@@ -1726,14 +1407,14 @@ async function restoreBackup(file) {
   if (!confirm(`This backup has ${incoming.length} entries.\n\n`
     + `New: ${fresh.length}\nReplaced here by a newer version: ${newer.length}\nStay as they are: ${kept}\n\n`
     + (healed ? `Missing photos that come back: ${healed}\n\n` : '')
-    + (missing ? `⚠️ ${plural(missing, 'photo is', 'photos are')} missing from this file. The text comes back without ${missing === 1 ? 'it' : 'them'}.\n\n` : '')
+    + (missing ? `${plural(missing, 'photo is', 'photos are')} missing from this file. The text comes back without ${missing === 1 ? 'it' : 'them'}.\n\n` : '')
     + 'Restore now? Nothing on this device is removed.')) return;
   openSheet(`<h3>Restoring…</h3><p>Please keep the app open.</p>`);
   try {
     const blobs = [];
     for (const p of usePhotos) blobs.push({ id: p.id, blob: await (await fetch(p.data)).blob() });
     await DB.putAll(use, blobs);
-    [...photoURLs.keys()].forEach(forgetPhoto);
+    forgetPhotos();
     await loadEntries();
     askPersist();
     closeSheet();
@@ -1936,7 +1617,7 @@ async function importDayOne(files) {
       progress();
     }
   } catch (e) { error = e && e.message ? e.message : String(e); }
-  [...photoURLs.keys()].forEach(forgetPhoto);
+  forgetPhotos();
   await loadEntries();
   askPersist();
   render();
@@ -1944,8 +1625,8 @@ async function importDayOne(files) {
     <p>${plural(doneEntries, 'entry', 'entries')} and ${plural(donePhotos, 'photo', 'photos')} imported.
       ${videos ? `${plural(videos, 'video is', 'videos are')} only noted in the entries.` : ''}
       ${empty ? `${plural(empty, 'empty entry was', 'empty entries were')} left out.` : ''}</p>
-    ${error ? `<p>⚠️ The import stopped: ${esc(error)}<br>Choose the same files again to continue.</p>` : ''}
-    ${failed.length ? `<p>⚠️ ${plural(failed.length, 'photo', 'photos')} could not be read. Choose the same files again to try once more.</p>` : ''}
+    ${error ? `<p class="stop">The import stopped: ${esc(error)}<br>Choose the same files again to continue.</p>` : ''}
+    ${failed.length ? `<p class="stop">${plural(failed.length, 'photo', 'photos')} could not be read. Choose the same files again to try once more.</p>` : ''}
     <p>Please keep your Day One files: they have the full-size photos and the videos.</p>
     <button class="primary" data-action="backup">Save a backup</button>
     <button class="secondary" data-action="closeSheet">Later</button>`);
@@ -1964,10 +1645,8 @@ const SHOW_BUTTON = '<button class="show-pw" type="button" data-action="showPass
 function renderLock() {
   if ($('#unlock-form')) return;
   document.body.classList.add('locked');
-  setTop('', 'Journal', '');
   view.innerHTML = `<form id="unlock-form" class="lock">
-    <div class="empty-icon">🔒</div>
-    <b>Your journal is locked</b>
+    <h1>Journal</h1>
     ${PASSWORD_NAME}
     ${passwordField('unlock-pw', 'Password', 'current-password')}
     <p class="lock-error" id="unlock-error" role="alert"></p>
@@ -2099,7 +1778,7 @@ function changePassword() {
 
 function passwordDone(title, left) {
   openSheet(`<h3>${title}</h3>
-    ${left ? `<p>⚠️ ${plural(left, 'item', 'items')} could not be encrypted yet. The app tries again at the next unlock.</p>` : ''}
+    ${left ? `<p class="stop">${plural(left, 'item', 'items')} could not be encrypted yet. The app tries again at the next unlock.</p>` : ''}
     <p>From now on, backups are locked with this password. Please save a new one now.
       Older backup files do not change: those without a password can still be read by anyone who has them.
       Your older locked photo files open together with the new text file.</p>
@@ -2114,6 +1793,7 @@ function passwordDone(title, left) {
 const actions = {
   ...mapActions,
   ...placeActions,
+  ...pageActions,
   back: goBack,
   backup: whileBusy(() => createBackup()),
   backupAll() {
@@ -2131,65 +1811,27 @@ const actions = {
     el.textContent = show ? 'Hide password' : 'Show password';
   },
   saveEntry,
-  cancelEdit,
+  closeEditor,
+  discardEdit: cancelEdit,
   deleteEntry: el => deleteEntry(el.dataset.id),
-  removePhoto: el => removePhoto(el.dataset.id),
+  removePhoto(el) { closeViewer(); removePhoto(el.dataset.id); },
   placeHere,
   mood(el) {
     readEditor();
     const v = Number(el.dataset.mood);
     editor.mood = editor.mood === v ? null : v;
     editor.dirty = true;
-    document.querySelectorAll('.moods button').forEach(b => b.classList.toggle('on', Number(b.dataset.mood) === editor.mood));
+    document.querySelectorAll('.moods button').forEach(b => b.setAttribute('aria-pressed', Number(b.dataset.mood) === editor.mood));
     saveDraft();
+    showEditorDetails(editor);
   },
   prompt() {
+    closeSheet();
     const t = $('#ed-text');
     const options = PROMPTS.filter(p => p !== t.placeholder);
     t.placeholder = options[Math.floor(Math.random() * options.length)];
     if (!t.value) t.focus();
     else toast(t.placeholder);
-  },
-  tag(el) {
-    state.query = '#' + el.dataset.tag;
-    location.hash = '#/';
-  },
-  month(el) {
-    const m = state.calMonth;
-    state.calMonth = new Date(m.getFullYear(), m.getMonth() + Number(el.dataset.step), 1);
-    // The selected day always belongs to the month on screen:
-    // today, otherwise the newest day with an entry, otherwise the 1st.
-    const first = dayKey(state.calMonth);
-    const today = dayKey(new Date());
-    const written = entries.map(e => dayKey(e.date)).find(k => k.slice(0, 7) === first.slice(0, 7));
-    state.calDay = today.slice(0, 7) === first.slice(0, 7) ? today : written || first;
-    renderCalendar();
-  },
-  calToday() {
-    state.calMonth = null;
-    state.calDay = null;
-    renderCalendar();
-  },
-  pickDay(el) {
-    state.calDay = el.dataset.day;
-    const y = window.scrollY;
-    renderCalendar();
-    window.scrollTo(0, y);
-  },
-  viewPhoto(el) {
-    if (!el.src) return;
-    overlay.className = 'open viewer';
-    overlay.innerHTML = `<button class="viewer-close" aria-label="Close">✕</button><img src="${el.src}" alt="">${photoCaption(el.dataset.photo)}`;
-    // The name of the closest town comes from the map inside the app.
-    const spot = $('#caption-place');
-    const e = spot && entries.find(x => x.photos.includes(el.dataset.photo));
-    if (e) {
-      const { lat, lon } = e.photoInfo[el.dataset.photo];
-      loadMapData().then(data => {
-        const text = placeText(describePlace(data, lat, lon));
-        if (text) spot.innerHTML = `${esc(text)}<small>${formatPlace({ lat, lon })}</small>`;
-      }).catch(() => {}); // the position alone stays
-    }
   },
 };
 
@@ -2200,12 +1842,38 @@ document.addEventListener('click', ev => {
   actions[el.dataset.action](el);
 });
 
-// Tapping the active tab again clears the search.
-$('#tabbar a[data-tab="journal"]').addEventListener('click', () => {
-  if (location.hash === '#/' || location.hash === '') { state.query = ''; renderTimeline(); }
+// Tapping the tab of the page on screen starts it afresh.
+$('#nav').addEventListener('click', ev => {
+  const a = ev.target.closest('a');
+  if (!a) return;
+  if (a.dataset.tab === 'find') state.query = '';
+  if (a.getAttribute('href') !== (location.hash || '#/')) return;
+  ev.preventDefault();
+  if (a.dataset.tab === 'days') { state.calDay = null; state.calMonth = false; }
+  if (a.dataset.tab === 'places') state.map = null;
+  render();
+});
+document.addEventListener('keydown', ev => {
+  if (ev.key !== 'Escape') return;
+  if (overlay.classList.contains('open')) closeSheet(); else if (viewer) closeViewer();
 });
 
-window.addEventListener('hashchange', () => { navCount++; closeSheet(); render(); });
+// The part of the screen above the keyboard: the editor and the sheets stay inside it.
+if (window.visualViewport) {
+  const fit = () => {
+    const v = window.visualViewport;
+    if (v.scale > 1.05) return; // the user is zooming into a page
+    const keyboard = window.innerHeight - v.height > 120;
+    document.documentElement.style.setProperty('--h', keyboard ? Math.round(v.height) + 'px' : '100%');
+    document.body.classList.toggle('keyboard', keyboard);
+    if (v.offsetTop || window.scrollY) window.scrollTo(0, 0);
+  };
+  window.visualViewport.addEventListener('resize', fit);
+  window.visualViewport.addEventListener('scroll', fit);
+  fit();
+}
+
+window.addEventListener('hashchange', () => { navCount++; closeSheet(); render(true); });
 
 // Coming back to the app: show the new day and anything another window has changed.
 // A protected journal is covered while it is in the background, and locked after a while.
@@ -2254,7 +1922,7 @@ async function openJournal() {
     if (locked) renderLock();
     else await openJournal();
   } catch (e) {
-    view.innerHTML = `<div class="empty"><div class="empty-icon">⚠️</div>
-      <b>The journal could not be opened</b><p class="muted">${esc(e && e.message ? e.message : e)}</p></div>`;
+    view.innerHTML = `<div class="empty"><h1>The journal could not be opened</h1>
+      <p>${esc(e && e.message ? e.message : e)}</p></div>`;
   }
 })();

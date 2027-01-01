@@ -5,8 +5,8 @@
 // Uses helpers from app.js, which is loaded after this file.
 
 const MAP_MAX = 1500000;       // closest zoom: pixels for the whole world, about 10 km on a phone
-const MAP_GROUP = 34;          // places closer than this (in pixels) share one dot
-const MAP_PAGE = 30;           // entries shown at once below the map
+const MAP_GROUP = 34;          // places closer than this (in pixels) share one mark
+const MAP_PAGE = 30;           // places listed at once below the map
 
 // ---------------------------------------------------------------------
 // Map data
@@ -137,105 +137,104 @@ function journalPoints(data) {
 let worldMap = null; // the map on screen
 
 async function renderMap() {
-  setTab('map');
-  setTop('', 'Map', '');
-  view.innerHTML = `
-    <div class="card map-box">
-      <canvas id="map" role="img" aria-label="Map of the places in your journal"></canvas>
-      <div class="map-buttons">
-        <button data-action="mapZoom" data-by="2" aria-label="Zoom in">+</button>
-        <button data-action="mapZoom" data-by="0.5" aria-label="Zoom out">−</button>
-        <button data-action="mapAll" aria-label="Show all places">⤢</button>
-      </div>
-      <p class="map-note" id="map-note">Loading the map…</p>
-    </div>
-    <div id="map-list"></div>
-    <div id="map-info"></div>
-    <p class="section-foot">The map is inside the app. No map service learns your places.<br>
-      Borders: Natural Earth. Towns: GeoNames (CC BY 4.0).</p>`;
-  const canvas = $('#map');
+  setTab('places');
+  view.innerHTML = `<section class="places" aria-label="Places"><div class="above"><canvas id="map" tabindex="0" role="img"
+      aria-label="Map of the places in your journal"></canvas></div>${lineHTML('Line between the map and the entries')}
+    <div class="below"><div class="head" id="map-head"><h1>Places</h1></div><div class="scroll" id="map-list"><p class="quiet">Loading the map…</p></div></div></section>`;
+  const root = $('.places'), canvas = $('#map'), list = $('#map-list');
+  const H = () => view.clientHeight;
+  const stops = () => [Math.round(H() * 0.28), Math.round(H() * 0.6), H() - 74];
+  const mover = movable(root, $('.line', root), { stops, start: stops()[1] });
+  whenResized(root, () => mover.set(stops()[1], false));
   let data;
   try { data = await loadMapData(); } catch (e) {
-    if (canvas.isConnected) $('#map-note').textContent = 'The map could not be loaded. Please connect to the internet once and try again.';
+    if (list.isConnected) list.innerHTML = '<p class="quiet">The map could not be loaded. Please connect to the internet once and try again.</p>';
     return;
   }
   if (!canvas.isConnected) return; // another page was opened meanwhile
   const points = journalPoints(data);
-  $('#map-note').hidden = points.length > 0;
-  $('#map-note').textContent = 'No places yet. Photos with a location appear here.';
   worldMap = createMap(canvas, data, points);
   const old = state.map;
   if (old && old.show) worldMap.show(old.show);
   else if (old) worldMap.restore(old);
   else worldMap.fit(points);
-  renderMapInfo(points);
   const ids = old && old.ids ? old.ids.filter(id => entries.some(e => e.id === id)) : [];
-  if (ids.length) selectPlaces(points.filter(p => ids.includes(p.id) && (!old.spots || old.spots.includes(p.x + '|' + p.y))));
+  const again = points.filter(p => ids.includes(p.id) && (!old.spots || old.spots.includes(p.x + '|' + p.y)));
+  if (again.length) selectPlaces(again); else listPlaces();
 }
 
-function renderMapInfo(points) {
-  if (!points.length) return;
-  const byCountry = new Map();
-  for (const p of points) {
-    if (!p.country) continue;
-    if (!byCountry.has(p.country)) byCountry.set(p.country, new Set());
-    byCountry.get(p.country).add(p.id);
+// All places below the map, the most frequent first.
+function listPlaces() {
+  const { points } = worldMap;
+  const head = $('#map-head'), list = $('#map-list');
+  list.onscroll = null;
+  const note = `<p class="hint">The map is inside the app. No map service learns your places.
+    Borders: Natural Earth. Towns: GeoNames (CC BY 4.0).</p>`;
+  if (!points.length) {
+    head.innerHTML = '<h1>No places yet</h1>';
+    list.innerHTML = '<p class="quiet">Entries and photos with a place appear here.</p>' + note;
+    return;
   }
-  const towns = new Set(points.filter(p => p.townId >= 0).map(p => p.townId)).size;
-  const list = [...byCountry].sort((a, b) => b[1].size - a[1].size || a[0].localeCompare(b[0]));
-  $('#map-info').innerHTML = `
-    <div class="stats">
-      <div class="card stat"><b>${byCountry.size}</b><span>${byCountry.size === 1 ? 'country' : 'countries'}</span></div>
-      <div class="card stat"><b>${towns}</b><span>${towns === 1 ? 'town' : 'towns'}</span></div>
-      <div class="card stat"><b>${new Set(points.map(p => p.id)).size}</b><span>entries</span></div>
-    </div>
-    <div class="tags">${list.map(([name, ids]) =>
-      `<button class="tag" data-action="mapCountry" data-country="${esc(name)}">${esc(name)} ${ids.size}</button>`).join('')}</div>`;
+  const count = by => {
+    const found = new Map();
+    for (const p of points) {
+      const k = by(p);
+      if (k === null) continue;
+      if (!found.has(k)) found.set(k, { ids: new Set(), p });
+      found.get(k).ids.add(p.id);
+    }
+    return [...found].sort((a, b) => b[1].ids.size - a[1].ids.size);
+  };
+  const towns = count(p => (p.townId >= 0 ? p.townId : null)), lands = count(p => p.country || null);
+  head.innerHTML = `<h1>${plural(towns.length, 'place', 'places')}</h1>${lands.length > 1 ? `<span>in ${lands.length} countries</span>` : ''}`;
+  const town = ([id, { ids, p }]) => `<button class="keep" data-action="mapTown" data-town="${id}"><span>${esc(p.town)}</span><small>${ids.size}</small></button>`;
+  list.innerHTML = `${lands.length > 1 ? `<div class="words">${lands.map(([name]) => `<button data-action="mapCountry" data-country="${esc(name)}">${esc(name)}</button>`).join('')}</div>` : ''}
+    ${towns.slice(0, MAP_PAGE).map(town).join('')}
+    ${towns.length > MAP_PAGE ? '<button class="strong" id="all-towns">Show all places</button>' : ''}${note}`;
+  if (towns.length > MAP_PAGE) $('#all-towns').onclick = ev => ev.target.insertAdjacentHTML('beforebegin', towns.slice(MAP_PAGE).map(town).join('')) || ev.target.remove();
+  list.scrollTop = 0;
 }
 
-// Shows the entries of the chosen dot below the map.
-function selectPlaces(points, count = MAP_PAGE) {
+// Shows the entries of the chosen places below the map.
+function selectPlaces(points) {
   const ids = new Set(points.map(p => p.id));
   const list = entries.filter(e => ids.has(e.id));
   worldMap.select(points);
-  const names = [...new Set(points.map(placeText))];
+  worldMap.shown = points;
+  const names = [...new Set(points.map(p => p.town || p.country))];
   const lands = [...new Set(points.map(p => p.country).filter(Boolean))];
-  const title = names.length === 1 ? names[0] || 'Somewhere at sea'
-    : `${names.length} places${lands.length && lands.length < 4 ? ' in ' + lands.join(', ') : ''}`;
+  const title = names.length === 1 ? names[0] || 'At sea' : lands.length === 1 ? lands[0] : `${names.length} places`;
   const spread = Math.max(...points.map(p => p.x)) - Math.min(...points.map(p => p.x))
     + Math.max(...points.map(p => p.y)) - Math.min(...points.map(p => p.y));
-  $('#map-list').innerHTML = `
-    <div class="day-head"><span>${esc(title)}</span>
-      <div class="map-actions">${spread * MAP_MAX > MAP_GROUP * 2 ? '<button class="tb" data-action="mapCloser">Zoom in</button>' : ''}
-        <button class="tb" data-action="mapClose" aria-label="Close the list">✕</button></div></div>
-    <p class="muted small map-count">${plural(list.length, 'entry', 'entries')}</p>
-    ${list.slice(0, count).map(entryCard).join('')}
-    ${list.length > count ? '<button class="secondary" data-action="mapMore">Show more</button>' : ''}`;
-  $('#map-info').hidden = true; // the entries are right below the map
-  worldMap.shown = { points, count };
-  hydratePhotos($('#map-list'));
+  $('#map-head').innerHTML = `<h1>${esc(title)}</h1>${names.length > 1 && spread * MAP_MAX > MAP_GROUP * 2 ? '<button data-action="mapCloser">Zoom in</button>' : ''}
+    <button data-action="mapClose">All places</button>`;
+  const first = list[list.length - 1];
+  longList($('#map-list'), `<p class="quiet">${plural(list.length, 'entry', 'entries')}${first ? ` since ${new Date(first.date).getFullYear()}` : ''}${
+    names.length > 1 ? `: ${esc(names.slice(0, 6).join(', '))}${names.length > 6 ? ' and more' : ''}` : ''}</p>`, list, list.map(e => e.id));
 }
 
 const mapActions = {
-  mapZoom: el => worldMap && worldMap.zoom(Number(el.dataset.by)),
-  mapAll: () => worldMap && worldMap.fit(worldMap.points),
-  mapCloser: () => worldMap.fit(worldMap.shown.points),
+  mapCloser: () => worldMap.fit(worldMap.shown),
   mapClose() {
     worldMap.select([]);
-    $('#map-list').innerHTML = '';
-    $('#map-info').hidden = false;
+    worldMap.fit(worldMap.points);
+    listPlaces();
   },
-  mapMore: () => selectPlaces(worldMap.shown.points, worldMap.shown.count + MAP_PAGE),
+  mapTown(el) {
+    const points = worldMap.points.filter(p => p.townId === Number(el.dataset.town));
+    worldMap.show(points);
+    selectPlaces(points);
+  },
   mapCountry(el) {
     const points = worldMap.points.filter(p => p.country === el.dataset.country);
     worldMap.fit(points);
     selectPlaces(points);
-    window.scrollTo(0, 0);
   },
   showOnMap(el) {
     const e = entries.find(x => x.id === el.dataset.id);
     const spots = [e.place, ...placedPhotos(e).map(p => e.photoInfo[p])].filter(Boolean);
     state.map = { ids: [e.id], show: spots.map(s => ({ x: worldX(s.lon), y: worldY(s.lat) })) };
+    stageKey = ''; // the map has to move
     location.hash = '#/map';
   },
 };
@@ -266,7 +265,7 @@ function createMap(canvas, data, points, onMove = null) {
     if (!waiting) { waiting = true; requestAnimationFrame(() => { waiting = false; if (canvas.isConnected) draw(); }); }
   }
 
-  // Places that are close together on screen become one dot.
+  // Places that are close together on screen share one mark: a line that is taller the more was written there.
   function group() {
     if (Math.abs(k / groupedAt - 1) < 0.01) return;
     groupedAt = k;
@@ -295,8 +294,14 @@ function createMap(canvas, data, points, onMove = null) {
       g.x = g.points.reduce((n, p) => n + p.x, 0) / g.points.length;
       g.y = g.points.reduce((n, p) => n + p.y, 0) / g.points.length;
       g.count = new Set(g.points.map(p => p.id)).size;
-      g.r = g.count === 1 ? 8 : Math.min(24, 11 + Math.log2(g.count) * 1.5);
+      const names = new Map();
+      for (const p of g.points) names.set(p.town, (names.get(p.town) || 0) + 1);
+      const [name] = [...names].sort((a, b) => b[1] - a[1])[0];
+      g.name = name && names.size > 1 ? `${name} +${names.size - 1}` : name;
+      g.towns = names;
     }
+    const most = Math.max(1, ...groups.map(g => g.count));
+    for (const g of groups) g.h = 11 + 29 * Math.sqrt(g.count / most);
   }
 
   // Far away, fine details of the borders are left out. That keeps moving the map smooth.
@@ -347,53 +352,50 @@ function createMap(canvas, data, points, onMove = null) {
 
     ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
     const shown = groups.filter(g => g.x > left - 30 / k && g.x < right + 30 / k && g.y > top - 30 / k && g.y < bottom + 30 / k);
-    // Names, the most important first. They never cover a dot or each other.
-    const taken = shown.map(g => [sx(g.x) - g.r, sy(g.y) - g.r, sx(g.x) + g.r, sy(g.y) + g.r]);
-    const write = (text, x, y, size, strong, dot) => {
-      ctx.font = `${strong ? 600 : 400} ${size}px -apple-system, system-ui, "Segoe UI", sans-serif`;
-      const w = ctx.measureText(text).width;
-      const ty = dot ? y - 9 : y;
-      const box = [x - w / 2 - 3, ty - size / 2 - 2, x + w / 2 + 3, (dot ? y + 3 : ty + size / 2 + 2)];
+    ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round';
+    const ink = color('--ink'), halo = color('--map-halo'), soft = color('--soft');
+    const isChosen = g => g.points.some(p => chosen.has(p));
+    // Names, the most important first. They never cover a mark or each other.
+    const taken = shown.map(g => [sx(g.x) - 4, sy(g.y) - g.h, sx(g.x) + 4, sy(g.y) + 2]);
+    if (onMove) taken.push([W / 2 - 6, H / 2 - 44, W / 2 + 6, H / 2 + 2]); // the mark in the middle
+    const write = (text, x, y, size, weight, align) => {
+      ctx.font = `${weight} ${size}px -apple-system, system-ui, "Segoe UI", sans-serif`;
+      const w = ctx.measureText(text).width, left = align === 'left' ? x : align === 'right' ? x - w : x - w / 2;
+      const box = [left - 2, y - size / 2 - 2, left + w + 2, y + size / 2 + 2];
       if (box[0] < 2 || box[2] > W - 2 || box[1] < 2 || box[3] > H - 2) return false;
       if (taken.some(t => box[0] < t[2] && box[2] > t[0] && box[1] < t[3] && box[3] > t[1])) return false;
       taken.push(box);
-      ctx.strokeText(text, x, ty);
-      ctx.fillText(text, x, ty);
-      if (dot) { ctx.beginPath(); ctx.arc(x, y, 1.8, 0, 7); ctx.fill(); }
+      ctx.textAlign = 'left';
+      ctx.lineWidth = 3.5;
+      ctx.strokeStyle = halo;
+      ctx.strokeText(text, left, y);
+      ctx.fillText(text, left, y);
       return true;
     };
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.lineWidth = 3;
-    ctx.strokeStyle = color('--map-halo');
-    ctx.fillStyle = color('--map-text');
-    if (k < 12000) {
-      const rank = k < 900 ? 2 : k < 2000 ? 3 : k < 4000 ? 4 : 9;
-      for (const c of inView.filter(x => x.rank <= rank).sort((a, b) => a.rank - b.rank)) write(c.name, sx(c.labelX), sy(c.labelY), 12, true, false);
+    ctx.fillStyle = ink;
+    for (const g of [...shown].sort((a, b) => isChosen(b) - isChosen(a) || b.count - a.count)) {
+      const on = isChosen(g), x = sx(g.x), y = sy(g.y), size = on ? 17 : 14;
+      ctx.fillRect(x - (on ? 3 : 1.25), y - g.h, on ? 6 : 2.5, g.h);
+      if (g.name) {
+        const look = on ? 600 : 400;
+        write(g.name, x + 7, y - 6, size, look, 'left') || write(g.name, x - 7, y - 6, size, look, 'right') || write(g.name, x, y - g.h - 10, size, look, 'center');
+      }
+    }
+    // Other names stay in the background.
+    ctx.fillStyle = soft;
+    if (k < 12000 && (k > 1500 || !groups.length)) {
+      const rank = k < 2000 ? 2 : k < 4000 ? 3 : 9;
+      for (const c of inView.filter(x => x.rank <= rank).sort((a, b) => a.rank - b.rank)) write(c.name, sx(c.labelX), sy(c.labelY), 12, 400, 'center');
     }
     if (k > 3000) {
       const { towns } = data;
       const most = Math.min(towns.names.length, 300 * (k / 3000) ** 2);
+      const known = new Set(shown.flatMap(g => [...g.towns.keys()]));
       for (let i = 0, n = 0; i < most && n < 24; i++) {
-        if (towns.x[i] < left || towns.x[i] > right || towns.y[i] < top || towns.y[i] > bottom) continue;
-        if (write(towns.names[i], sx(towns.x[i]), sy(towns.y[i]), 11, false, true)) n++;
-      }
-    }
-
-    ctx.textAlign = 'center';
-    for (const g of [...shown].sort((a, b) => a.count - b.count)) {
-      const on = g.points.some(p => chosen.has(p));
-      ctx.beginPath();
-      ctx.arc(sx(g.x), sy(g.y), g.r, 0, 7);
-      ctx.fillStyle = color(on ? '--map-chosen' : '--accent');
-      ctx.fill();
-      ctx.lineWidth = 2;
-      ctx.strokeStyle = '#fff';
-      ctx.stroke();
-      if (g.count > 1) {
-        ctx.fillStyle = '#fff';
-        ctx.font = '600 12px -apple-system, system-ui, "Segoe UI", sans-serif';
-        ctx.fillText(g.count, sx(g.x), sy(g.y) + 0.5);
+        if (towns.x[i] < left || towns.x[i] > right || towns.y[i] < top || towns.y[i] > bottom || known.has(towns.names[i])) continue;
+        const x = sx(towns.x[i]), y = sy(towns.y[i]);
+        if (write(towns.names[i], x, y - 9, 12, 400, 'center') || (onMove && write(towns.names[i], x + 9, y - 3, 12, 400, 'left'))) { n++; ctx.beginPath(); ctx.arc(x, y, 1.6, 0, 7); ctx.fill(); }
       }
     }
     if (onMove) { onMove(cx, cy); return; }
@@ -454,8 +456,10 @@ function createMap(canvas, data, points, onMove = null) {
     if (onMove) { cx += (at.x - W / 2) / k; cy += (at.y - H / 2) / k; changed(); return; }
     let best = null, near = Infinity;
     for (const g of groups) {
-      const far = Math.hypot((g.x - cx) * k + W / 2 - at.x, (g.y - cy) * k + H / 2 - at.y) - g.r;
-      if (far < 14 && far < near) { near = far; best = g; }
+      const gx = (g.x - cx) * k + W / 2, gy = (g.y - cy) * k + H / 2;
+      // The mark with its name, a little generous for a finger.
+      const far = Math.hypot(Math.max(0, gx - at.x, at.x - gx - 50), Math.max(0, gy - g.h - at.y, at.y - gy));
+      if (far < 20 && far < near) { near = far; best = g; }
     }
     if (best) selectPlaces(best.points);
     else if (chosen.size) mapActions.mapClose();
@@ -467,11 +471,16 @@ function createMap(canvas, data, points, onMove = null) {
     const at = where(ev);
     zoomAt(Math.exp(-clamp(ev.deltaY, -120, 120) / 300), at.x, at.y);
   }, { passive: false });
+  canvas.addEventListener('keydown', ev => {
+    const step = { ArrowLeft: [-60, 0], ArrowRight: [60, 0], ArrowUp: [0, -60], ArrowDown: [0, 60] }[ev.key];
+    if (step) { cx += step[0] / k; cy += step[1] / k; changed(); } else if (ev.key === '+') zoomAt(2, W / 2, H / 2); else if (ev.key === '-') zoomAt(0.5, W / 2, H / 2); else return;
+    ev.preventDefault();
+  });
 
   measure();
   new ResizeObserver((_, watcher) => {
     if (!canvas.isConnected) { watcher.disconnect(); return; }
-    if (canvas.clientWidth !== W || canvas.clientHeight !== H) { measure(); changed(); }
+    if (canvas.clientWidth !== W || canvas.clientHeight !== H) { measure(); changed(); draw(); } // drawn at once, otherwise it flickers while the line moves
   }).observe(canvas);
 
   return {
