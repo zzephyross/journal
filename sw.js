@@ -1,12 +1,12 @@
 // Offline support: keeps a copy of the app on the phone so it opens without internet.
 // Raise the version number (here AND the ?v= in index.html) after changing any file.
 // Your journal entries are NOT in here – they live in the browser's database on your phone.
-const CACHE = 'journal-v1';
+const CACHE = 'journal-v2';
 const FILES = [
   './',
   'index.html',
-  'styles.css?v=1',
-  'app.js?v=1',
+  'styles.css?v=2',
+  'app.js?v=2',
   'manifest.webmanifest',
   'icons/icon-180.png',
   'icons/icon-192.png',
@@ -23,7 +23,7 @@ self.addEventListener('install', event => {
 
 self.addEventListener('activate', event => {
   event.waitUntil(
-    caches.keys().then(keys => Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k))))
+    caches.keys().then(keys => Promise.all(keys.filter(k => k.startsWith('journal-') && k !== CACHE).map(k => caches.delete(k))))
   );
   self.clients.claim();
 });

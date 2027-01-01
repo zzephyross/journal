@@ -177,6 +177,13 @@ main { max-width: 700px; margin: 0 auto; padding: 4px 16px 84px; }
   background: var(--accent-soft); color: var(--accent-text); font-size: 15px;
 }
 
+.primary.day-write { margin: 0 0 12px; }
+.photo-missing {
+  display: flex; align-items: center; justify-content: center; min-height: 90px; padding: 8px;
+  border: 1px dashed var(--muted); border-radius: 10px; color: var(--muted); font-size: 14px; text-align: center;
+}
+.photo-missing.thumb { min-height: 0; }
+
 /* ---------- Editor ---------- */
 .editor { margin-top: 14px; padding: 14px 16px; }
 .editor input, .editor textarea {
@@ -184,10 +191,11 @@ main { max-width: 700px; margin: 0 auto; padding: 4px 16px 84px; }
   font: inherit; outline: none; padding: 8px 0;
 }
 .editor input[type=file], [hidden] { display: none !important; }
-.editor .ed-date { color: var(--accent-text); font-size: 15px; width: auto; -webkit-appearance: none; }
+/* 16px or more: smaller fields make the iPhone zoom in */
+.editor .ed-date { color: var(--accent-text); font-size: 16px; width: auto; -webkit-appearance: none; }
 .editor .ed-title { font-size: 22px; font-weight: 600; border-bottom: 0.5px solid var(--sep); }
 .editor textarea { min-height: 220px; resize: none; font-size: 18px; line-height: 1.5; overflow: hidden; }
-.editor .ed-tags { border-top: 0.5px solid var(--sep); font-size: 15px; padding-top: 12px; }
+.editor .ed-tags { border-top: 0.5px solid var(--sep); font-size: 16px; padding-top: 12px; }
 
 .moods { display: flex; gap: 6px; margin: 6px 0 4px; }
 .moods button {
@@ -226,7 +234,7 @@ main { max-width: 700px; margin: 0 auto; padding: 4px 16px 84px; }
 .cal-grid button.has { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
 .cal-grid button.today { box-shadow: inset 0 0 0 2px var(--accent); }
 .cal-grid button.sel { background: var(--accent); color: #fff; }
-.day-head { padding: 22px 4px 8px; font-size: 20px; font-weight: 700; }
+.day-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 4px 4px; min-height: 58px; font-size: 20px; font-weight: 700; }
 
 /* ---------- Tab bar ---------- */
 #tabbar {

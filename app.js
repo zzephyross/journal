@@ -9,7 +9,8 @@ const topbar = $('#topbar');
 const overlay = $('#overlay');
 
 const APP_ID = 'my-journal';
-const DRAFT_KEY = 'journal-draft';
+const DRAFT_PREFIX = 'journal-draft:';     // one draft per entry, plus one for a new entry
+const OLD_DRAFT_KEY = 'journal-draft';     // used by version 1
 const LAST_BACKUP_KEY = 'journal-last-backup';
 const BACKUP_REMIND_DAYS = 7;
 
@@ -40,7 +41,7 @@ const PROMPTS = [
 let entries = [];          // all entries, newest first
 let editor = null;         // the entry being written or edited
 let navCount = 0;          // how many pages we moved inside the app (for "back")
-const state = { query: '', calMonth: null, calDay: null };
+const state = { query: '', calMonth: null, calDay: null, today: null };
 
 // ---------------------------------------------------------------------
 // Small helpers
@@ -54,6 +55,7 @@ const toLocalInput = d => { d = new Date(d); return `${dayKey(d)}T${pad(d.getHou
 const fmt = (d, opts) => new Date(d).toLocaleString('en-GB', opts);
 const fmtTime = d => fmt(d, { hour: '2-digit', minute: '2-digit' });
 const fmtLong = d => fmt(d, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 const newId = () => (crypto.randomUUID ? crypto.randomUUID()
   : Date.now().toString(36) + Math.random().toString(36).slice(2));
 const parseTags = s => [...new Set(String(s).split(',')
@@ -81,7 +83,7 @@ function goBack() {
 }
 
 function storageGet(key) { try { return localStorage.getItem(key); } catch (e) { return null; } }
-function storageSet(key, val) { try { localStorage.setItem(key, val); } catch (e) { /* ignore */ } }
+function storageSet(key, val) { try { localStorage.setItem(key, val); return true; } catch (e) { return false; } }
 function storageDel(key) { try { localStorage.removeItem(key); } catch (e) { /* ignore */ } }
 
 // ---------------------------------------------------------------------
@@ -120,7 +122,29 @@ const DB = (() => {
     get: (store, id) => run(store, 'readonly', s => s.get(id)),
     put: (store, value) => run(store, 'readwrite', s => s.put(value)),
     del: (store, id) => run(store, 'readwrite', s => s.delete(id)),
-    count: store => run(store, 'readonly', s => s.count()),
+    keys: store => run(store, 'readonly', s => s.getAllKeys()),
+    // Entries and photos from exactly the same moment (for backups).
+    async snapshot() {
+      const db = await open();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(['entries', 'photos'], 'readonly');
+        const e = tx.objectStore('entries').getAll();
+        const p = tx.objectStore('photos').getAll();
+        tx.oncomplete = () => resolve({ entries: e.result, photos: p.result });
+        tx.onerror = tx.onabort = () => reject(tx.error);
+      });
+    },
+    // Write everything or nothing (for restoring).
+    async putAll(entryList, photoList) {
+      const db = await open();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(['entries', 'photos'], 'readwrite');
+        for (const p of photoList) tx.objectStore('photos').put(p);
+        for (const e of entryList) tx.objectStore('entries').put(e);
+        tx.oncomplete = () => resolve();
+        tx.onerror = tx.onabort = () => reject(tx.error);
+      });
+    },
   };
 })();
 
@@ -135,6 +159,13 @@ function normalize(e) {
     photos: Array.isArray(e.photos) ? e.photos : [],
     created: e.created || e.date, updated: e.updated || e.date,
   };
+}
+// Read the entries again in case another window changed them. Tells whether anything is different.
+async function refreshEntries() {
+  const mark = () => entries.map(e => e.id + e.updated).join();
+  const before = mark();
+  await loadEntries();
+  return mark() !== before;
 }
 function sortEntries() { entries.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0)); }
 
@@ -156,6 +187,12 @@ async function hydratePhotos(root = view) {
   for (const img of root.querySelectorAll('img[data-photo]')) {
     const url = await photoURL(img.dataset.photo);
     if (url) img.src = url;
+    else {
+      const gone = document.createElement('div');
+      gone.className = 'photo-missing' + (img.classList.contains('thumb') ? ' thumb' : '');
+      gone.textContent = img.classList.contains('thumb') ? '?' : 'This photo is missing';
+      img.replaceWith(gone);
+    }
   }
 }
 function forgetPhoto(id) {
@@ -192,17 +229,21 @@ function setTop(left, title, right) {
 function setTab(tab) {
   document.querySelectorAll('#tabbar a').forEach(a => a.classList.toggle('active', a.dataset.tab === tab));
   document.body.classList.toggle('editing', tab === 'editor');
-  document.body.classList.toggle('no-fab', tab === 'settings' || tab === 'entry');
+  document.body.classList.toggle('no-fab', tab !== 'journal');
 }
 
 function render() {
   const [name = '', a = '', ] = location.hash.replace(/^#\/?/, '').split('/');
   window.scrollTo(0, 0);
-  if (name !== 'new' && name !== 'edit') editor = null;
+  if (!['new', 'edit', 'draft'].includes(name)) editor = null;
+  // A new day has started since the last page: the calendar goes back to today.
+  const today = dayKey(new Date());
+  if (state.today !== today) { state.today = today; state.calMonth = null; state.calDay = null; }
   if (name === 'calendar') renderCalendar();
   else if (name === 'settings') renderSettings();
   else if (name === 'entry') renderEntry(decodeURIComponent(a));
   else if (name === 'new') renderEditor(null, a);
+  else if (name === 'draft') renderEditor(null, '', decodeURIComponent(a));
   else if (name === 'edit') renderEditor(decodeURIComponent(a));
   else renderTimeline();
 }
@@ -235,15 +276,35 @@ function matches(e, q) {
   return `${e.title}\n${e.text}\n${e.tags.join(' ')}`.toLowerCase().includes(q);
 }
 
+// Entries written or edited after the last backup.
+function changedSinceBackup() {
+  const last = storageGet(LAST_BACKUP_KEY);
+  return last ? entries.filter(e => new Date(e.updated) > new Date(last)).length : entries.length;
+}
+
 function backupBanner() {
   if (!entries.length) return '';
   const last = storageGet(LAST_BACKUP_KEY);
   const days = last ? Math.floor((Date.now() - new Date(last)) / 86400000) : null;
-  if (days !== null && days < BACKUP_REMIND_DAYS) return '';
-  const text = days === null ? 'You have not saved a backup yet.' : `Your last backup was ${days} days ago.`;
+  const changed = changedSinceBackup();
+  if (days !== null && (days < BACKUP_REMIND_DAYS || !changed)) return '';
+  const text = days === null ? 'You have not saved a backup yet.'
+    : `Your last backup was ${days} days ago. ${plural(changed, 'entry is', 'entries are')} not in it.`;
   return `<div class="banner warn"><b>Keep your journal safe</b>
-    <span class="small">${text} Your entries live only on this phone – save a backup file to iCloud Drive.</span>
+    <span class="small">${text} Your journal exists only on this device.</span>
     <button class="primary" data-action="backup">Save a backup now</button></div>`;
+}
+
+// Writing that was started but not saved.
+function unfinished() {
+  const rows = listDrafts().map(d => {
+    const name = d.title.trim() || d.text.trim().split('\n')[0]
+      || (d.photos.length ? plural(d.photos.length, 'photo', 'photos') : 'No text yet');
+    const href = d.key.startsWith('new:') ? '#/draft/' : '#/edit/';
+    return `<a class="memory" href="${href}${encodeURIComponent(d.key)}">${esc(name.slice(0, 80))}
+      <span>· ${d.key.startsWith('new:') ? '' : 'edit of '}${fmt(d.date, { day: 'numeric', month: 'short', year: 'numeric' })}</span></a>`;
+  }).join('');
+  return rows ? `<div class="banner"><b>Not saved yet – tap to continue</b>${rows}</div>` : '';
 }
 
 function onThisDay() {
@@ -273,7 +334,7 @@ function renderTimeline() {
 
 function renderList() {
   const q = state.query.trim().toLowerCase();
-  $('#extras').innerHTML = q ? '' : backupBanner() + onThisDay();
+  $('#extras').innerHTML = q ? '' : unfinished() + backupBanner() + onThisDay();
   const list = q ? entries.filter(e => matches(e, q)) : entries;
   let html = '';
   if (!entries.length) {
@@ -328,6 +389,9 @@ async function deleteEntry(id) {
   if (!e || !confirm('Delete this entry? This cannot be undone.')) return;
   for (const p of e.photos) { await DB.del('photos', p); forgetPhoto(p); }
   await DB.del('entries', id);
+  const draft = readDraft(id);
+  if (draft) for (const p of draft.added) { await DB.del('photos', p); forgetPhoto(p); }
+  storageDel(DRAFT_PREFIX + id);
   entries = entries.filter(x => x.id !== id);
   toast('Entry deleted');
   goBack();
@@ -337,32 +401,97 @@ async function deleteEntry(id) {
 // Editor (new entry / edit entry)
 // ---------------------------------------------------------------------
 
-function renderEditor(id, dayParam) {
+// Drafts: text and photo ids that are not saved yet. They survive closing the app.
+// A new entry has its own draft ("new:..."), an edited entry uses the entry's id.
+function readDraft(key) {
+  try {
+    const d = JSON.parse(storageGet(DRAFT_PREFIX + key) || 'null');
+    if (!d) return null;
+    const list = v => (Array.isArray(v) ? v : []);
+    return {
+      ...d, key, date: d.date || toLocalInput(new Date()), title: d.title || '', text: d.text || '', tags: d.tags || '',
+      mood: d.mood || null, photos: Array.isArray(d.photos) ? d.photos : null, added: list(d.added), removed: list(d.removed),
+    };
+  } catch (e) { return null; }
+}
+const hasContent = d => !!(d.title.trim() || d.text.trim() || d.tags.trim() || d.mood || (d.photos || []).length);
+
+function listDrafts() {
+  const keys = [];
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k.startsWith(DRAFT_PREFIX)) keys.push(k.slice(DRAFT_PREFIX.length));
+    }
+  } catch (e) { /* no storage */ }
+  return keys.map(readDraft)
+    .filter(d => d && (d.key.startsWith('new:') ? hasContent(d) : entries.some(e => e.id === d.key)))
+    .map(d => ({ ...d, photos: d.photos || [] }))
+    .sort((a, b) => (a.date < b.date ? 1 : -1));
+}
+// The unfinished new entry for a certain day, if there is one.
+function draftForDay(day) {
+  return listDrafts().find(d => d.key.startsWith('new:') && d.date.slice(0, 10) === day) || null;
+}
+
+function saveDraft(ed = editor) {
+  const { session, id, date, title, text, mood, tags, photos } = ed;
+  if (ed.isNew && !ed.loading && !hasContent(ed)) { storageDel(DRAFT_PREFIX + ed.key); return; }
+  const ok = storageSet(DRAFT_PREFIX + ed.key, JSON.stringify({
+    session, id, date: date || ed.startDate, title, text, mood, tags, photos, added: [...ed.added], removed: [...ed.removed],
+  }));
+  if (!ok && !ed.warned) { ed.warned = true; toast('This text cannot be kept as a draft. Please save it before leaving.'); }
+}
+// Version 1 kept a single draft; move it to the new place.
+function moveOldDraft() {
+  try {
+    const old = JSON.parse(storageGet(OLD_DRAFT_KEY) || 'null');
+    if (old && old.key) {
+      const session = newId();
+      const key = old.key === 'new' ? 'new:' + session : old.key;
+      if (!storageGet(DRAFT_PREFIX + key) && !storageSet(DRAFT_PREFIX + key, JSON.stringify({ ...old, session }))) return;
+    }
+  } catch (e) { /* ignore a broken draft */ }
+  storageDel(OLD_DRAFT_KEY);
+}
+
+let photoWork = Promise.resolve();   // photos that are still being prepared
+const closedSessions = new Set();    // editors that were saved or cancelled
+
+function renderEditor(id, dayParam, draftKey) {
   const existing = id ? entries.find(x => x.id === id) : null;
   if (id && !existing) { location.replace('#/'); return; }
 
-  const routeKey = existing ? existing.id : 'new/' + (dayParam || '');
+  const routeKey = location.hash;
   if (!editor || editor.routeKey !== routeKey) {
     let date = new Date();
     if (!existing && /^\d{4}-\d{2}-\d{2}$/.test(dayParam || '')) {
       const [y, mo, d] = dayParam.split('-').map(Number);
       date = new Date(y, mo - 1, d, date.getHours(), date.getMinutes());
     }
+    // Bring back what was not saved last time, but only if it belongs to this day or entry.
+    const draft = existing ? readDraft(existing.id) : draftKey ? readDraft(draftKey) : draftForDay(dayKey(date));
+    if (draftKey && !draft) { location.replace('#/'); return; }
+
     const src = existing || { id: newId(), date: date.toISOString(), title: '', text: '', mood: null, tags: [], photos: [] };
+    const session = newId();
     editor = {
-      routeKey, id: src.id, isNew: !existing, created: existing ? existing.created : null,
-      date: toLocalInput(src.date), title: src.title, text: src.text, mood: src.mood,
+      routeKey, key: existing ? existing.id : 'new:' + session, session, saving: false, loading: 0,
+      id: src.id, isNew: !existing, created: existing ? existing.created : null,
+      date: toLocalInput(src.date), startDate: toLocalInput(src.date), title: src.title, text: src.text, mood: src.mood,
       tags: src.tags.join(', '), photos: [...src.photos],
-      added: new Map(), removed: new Set(), dirty: false,
+      added: new Set(), removed: new Set(), dirty: false,
     };
-    // Bring back text that was not saved last time (e.g. the app was closed).
-    try {
-      const draft = JSON.parse(storageGet(DRAFT_KEY) || 'null');
-      if (draft && draft.key === (existing ? existing.id : 'new')) {
-        Object.assign(editor, { date: draft.date, title: draft.title, text: draft.text, mood: draft.mood, tags: draft.tags, dirty: true });
-        setTimeout(() => toast('Your unsaved text was restored'), 300);
-      }
-    } catch (e) { /* ignore a broken draft */ }
+    if (draft) {
+      Object.assign(editor, {
+        key: draft.key, date: draft.date, title: draft.title, text: draft.text, mood: draft.mood, tags: draft.tags, dirty: true,
+        added: new Set(draft.added), removed: new Set(draft.removed),
+      });
+      if (draft.session) editor.session = draft.session;
+      if (!existing) { editor.startDate = draft.date; if (draft.id) editor.id = draft.id; }
+      if (draft.photos) editor.photos = [...draft.photos];
+      setTimeout(() => toast('Your unsaved entry was restored'), 300);
+    }
   }
 
   setTab('editor');
@@ -405,11 +534,6 @@ function readEditor() {
   editor.tags = $('#ed-tags').value;
 }
 
-function saveDraft() {
-  const { date, title, text, mood, tags } = editor;
-  storageSet(DRAFT_KEY, JSON.stringify({ key: editor.isNew ? 'new' : editor.id, date, title, text, mood, tags }));
-}
-
 function renderEditorPhotos() {
   const box = $('#ed-photos');
   box.innerHTML = editor.photos.map(p =>
@@ -417,44 +541,74 @@ function renderEditorPhotos() {
   hydratePhotos(box);
 }
 
-async function addPhotos(ev) {
+function addPhotos(ev) {
   const files = [...ev.target.files];
   ev.target.value = '';
   if (!files.length) return;
   toast(files.length > 1 ? `Adding ${files.length} photos…` : 'Adding photo…');
-  for (const f of files) {
-    try {
-      const blob = await shrinkImage(f);
-      if (!blob) continue;
-      const pid = newId();
-      editor.added.set(pid, blob);
-      photoURLs.set(pid, URL.createObjectURL(blob));
-      editor.photos.push(pid);
-    } catch (e) {
-      toast('A photo could not be read');
-    }
-  }
-  editor.dirty = true;
-  renderEditorPhotos();
+  const ed = editor;
+  // Remember the draft now, so the photos find it even if the editor is left meanwhile.
+  readEditor();
+  ed.loading++;
+  saveDraft(ed);
+  photoWork = photoWork.then(() => storePhotos(ed, files)).finally(() => {
+    const live = editor && editor.key === ed.key ? editor : ed;
+    ed.loading--;
+    if (!closedSessions.has(ed.session)) saveDraft(live);
+  });
 }
 
-function removePhoto(pid) {
-  editor.photos = editor.photos.filter(p => p !== pid);
-  if (editor.added.has(pid)) { editor.added.delete(pid); forgetPhoto(pid); }
-  else editor.removed.add(pid);
-  editor.dirty = true;
+// Photos are stored right away and belong to the draft until the entry is saved.
+async function storePhotos(ed, files) {
+  let failed = 0;
+  for (const f of files) {
+    if (closedSessions.has(ed.session)) return;
+    const pid = newId();
+    try {
+      const blob = await shrinkImage(f);
+      if (!blob) throw new Error('empty photo');
+      await DB.put('photos', { id: pid, blob });
+    } catch (e) { failed++; continue; }
+    if (closedSessions.has(ed.session)) { await DB.del('photos', pid); return; }
+    // The editor may have been left and opened again in the meantime.
+    const live = editor && editor.key === ed.key ? editor : ed;
+    live.added.add(pid);
+    live.photos.push(pid);
+    live.dirty = true;
+    saveDraft(live);
+    if (live === editor) renderEditorPhotos();
+  }
+  if (failed) alert(failed > 1 ? `${failed} photos could not be added.` : 'A photo could not be added.');
+}
+
+async function removePhoto(pid) {
+  const ed = editor;
+  if (ed.saving) return;
+  ed.photos = ed.photos.filter(p => p !== pid);
+  const wasNew = ed.added.delete(pid);
+  if (!wasNew) ed.removed.add(pid);
+  ed.dirty = true;
+  saveDraft(ed);
   renderEditorPhotos();
+  if (wasNew) { await DB.del('photos', pid); forgetPhoto(pid); }
 }
 
 async function saveEntry() {
-  readEditor();
   const ed = editor;
-  if (!ed.title.trim() && !ed.text.trim() && !ed.photos.length) { toast('Write something first'); return; }
-  let date = new Date(ed.date);
-  if (isNaN(date)) date = new Date();
+  if (!ed || ed.saving) return; // a second tap on Save does nothing
+  ed.saving = true;
   try {
-    for (const [pid, blob] of ed.added) await DB.put('photos', { id: pid, blob });
-    for (const pid of ed.removed) { await DB.del('photos', pid); forgetPhoto(pid); }
+    // Wait until every chosen photo is ready, so none gets left out.
+    let work;
+    do { work = photoWork; await work; } while (work !== photoWork);
+    if (editor === ed) readEditor();
+    if (!ed.title.trim() && !ed.text.trim() && !ed.photos.length) {
+      ed.saving = false;
+      toast('Add some text or a photo first');
+      return;
+    }
+    let date = new Date(ed.date);
+    if (isNaN(date)) date = new Date(ed.startDate); // date field was cleared: keep the day it was opened with
     const now = new Date().toISOString();
     const entry = normalize({
       id: ed.id, date: date.toISOString(), title: ed.title.trim(), text: ed.text.replace(/\s+$/, ''),
@@ -466,24 +620,32 @@ async function saveEntry() {
     entries.push(entry);
     sortEntries();
   } catch (e) {
+    ed.saving = false;
     alert('Saving failed: ' + (e && e.message ? e.message : e) + '\nYour text is still here – please try again.');
     return;
   }
-  storageDel(DRAFT_KEY);
+  closedSessions.add(ed.session);
+  storageDel(DRAFT_PREFIX + ed.key);
   askPersist();
-  editor = null;
+  // Only now that the entry is safe, clean up the photos that were taken out.
+  for (const pid of ed.removed) { await DB.del('photos', pid).catch(() => {}); forgetPhoto(pid); }
   toast('Saved');
+  if (editor !== ed) { if (!editor) render(); return; } // the user already moved on
+  editor = null;
   if (ed.isNew) location.replace('#/entry/' + encodeURIComponent(ed.id));
   else goBack();
 }
 
-function cancelEdit() {
+async function cancelEdit() {
+  const ed = editor;
+  if (!ed || ed.saving) return;
   readEditor();
-  if (editor.dirty && !confirm('Discard your changes?')) return;
-  for (const pid of editor.added.keys()) forgetPhoto(pid);
-  storageDel(DRAFT_KEY);
+  if (ed.dirty && !confirm('Discard your changes?')) return;
+  closedSessions.add(ed.session);
+  storageDel(DRAFT_PREFIX + ed.key);
   editor = null;
   goBack();
+  for (const pid of ed.added) { await DB.del('photos', pid); forgetPhoto(pid); }
 }
 
 // ---------------------------------------------------------------------
@@ -535,10 +697,11 @@ function renderCalendar() {
       <div class="card stat"><b>${entries.length}</b><span>entries</span></div>
     </div>
     <div class="card cal"><div class="cal-grid">${grid}</div></div>
-    <div class="day-head">${fmt(selDate, { weekday: 'long', day: 'numeric', month: 'long' })}</div>
-    ${sel.length ? sel.map(entryCard).join('')
-      : `<p class="muted center small">No entry on this day.</p>
-         <a class="primary" href="#/new/${state.calDay}">Write about this day</a>`}`;
+    <div class="day-head"><span>${fmt(selDate, { weekday: 'long', day: 'numeric', month: 'long' })}</span>
+      ${state.calDay === today ? '' : '<button class="tb" data-action="calToday">Today</button>'}</div>
+    <a class="primary day-write" href="#/new/${state.calDay}">${draftForDay(state.calDay) ? 'Continue your unsaved entry'
+      : `${sel.length ? 'Add another' : 'Write'} for ${state.calDay === today ? 'today' : fmt(selDate, { day: 'numeric', month: 'long' })}`}</a>
+    ${sel.length ? sel.map(entryCard).join('') : '<p class="muted center small">No entry on this day.</p>'}`;
   hydratePhotos();
 }
 
@@ -549,7 +712,11 @@ function renderCalendar() {
 async function renderSettings() {
   setTab('settings');
   setTop('', 'Backup', '');
-  const photoCount = await DB.count('photos');
+  const stored = new Set(await DB.keys('photos'));
+  const refs = entries.flatMap(e => e.photos);
+  const photoCount = refs.filter(p => stored.has(p)).length;
+  const missing = refs.length - photoCount;
+  const changed = changedSinceBackup();
   const words = entries.reduce((n, e) => n + wordCount(e.title + ' ' + e.text), 0);
   const last = storageGet(LAST_BACKUP_KEY);
   const persisted = navigator.storage && navigator.storage.persisted ? await navigator.storage.persisted().catch(() => false) : false;
@@ -560,7 +727,7 @@ async function renderSettings() {
     <div class="section-head">Your journal</div>
     <div class="card">
       <div class="row"><span class="grow">Entries</span><span class="value">${entries.length}</span></div>
-      <div class="row"><span class="grow">Photos</span><span class="value">${photoCount}</span></div>
+      <div class="row"><span class="grow">Photos</span><span class="value">${photoCount}${missing ? ` (${missing} missing)` : ''}</span></div>
       <div class="row"><span class="grow">Words written</span><span class="value">${words.toLocaleString('en-GB')}</span></div>
       ${first ? `<div class="row"><span class="grow">Writing since</span><span class="value">${fmt(first.date, { day: 'numeric', month: 'short', year: 'numeric' })}</span></div>` : ''}
     </div>
@@ -570,17 +737,20 @@ async function renderSettings() {
       <button class="row action" data-action="backup">⬆︎ Save a backup file</button>
       <label class="row action">⬇︎ Restore from a backup file<input type="file" id="restore-file" accept=".json,application/json" hidden></label>
     </div>
-    <p class="section-foot">Last backup: ${last ? fmtLong(last) : 'never'}.<br>
-      Save it to iCloud Drive (or anywhere you like). You can lock the file with a password.
-      Restoring adds the entries from the file – nothing on this device is removed.</p>
+    <p class="section-foot">${last
+      ? `Last backup: ${fmtLong(last)}, ${fmtTime(last)}. ${changed ? `${plural(changed, 'entry has', 'entries have')} been added or edited since.` : 'Nothing was added or edited since.'}`
+      : 'You have not saved a backup on this device yet.'}<br>
+      Keep the file somewhere other than this device, and check that it arrived. Without a password, anyone who gets the file can read it.
+      Restoring never removes entries, and the newer version of an entry is kept.</p>
 
     <div class="section-head">Privacy</div>
     <div class="card"><div class="row small">
-      Your journal is stored only on this device. It is never uploaded anywhere – the website only delivers the app itself.
-      Nobody else can read your entries, and nothing is shared unless you save a backup file yourself.
+      Your journal is stored on this device, in this app. It is not sent to any server.
+      It is not locked yet: anyone who can use this device unlocked can read it.
     </div></div>
-    <p class="section-foot">⚠️ Never delete the app icon from your home screen – that deletes the journal too.
-      Updates install themselves. Protected storage: ${persisted ? 'on' : 'not yet (turns on after you save entries)'}.</p>`;
+    <p class="section-foot">⚠️ Deleting the app icon or clearing the website data deletes the journal.
+      Without a backup it cannot be brought back. Updates install themselves.<br>
+      Protected from automatic clean-up by the browser: ${persisted ? 'yes' : 'no'}.</p>`;
 
   $('#restore-file').addEventListener('change', ev => {
     const f = ev.target.files[0];
@@ -671,20 +841,25 @@ function askRestorePassword() {
 }
 
 async function createBackup() {
-  if (!entries.length) { toast('There is nothing to back up yet'); return; }
+  if (!(await DB.keys('entries')).length) { toast('There is nothing to back up yet'); return; }
   const password = await askBackupPassword();
   if (password === null) return;
-  openSheet(`<h3>Preparing backup…</h3><p>Packing ${entries.length} entries and their photos.</p>`);
-  let file;
+  openSheet(`<h3>Preparing backup…</h3><p>Packing your entries and photos.</p>`);
+  let file, count, missing;
+  const takenAt = new Date().toISOString();
   try {
-    const photos = await DB.all('photos');
-    const used = new Set(entries.flatMap(e => e.photos));
+    // Always read what is really stored, not what this screen happens to show.
+    const snap = await DB.snapshot();
+    const all = snap.entries.map(normalize);
+    const used = new Set(all.flatMap(e => e.photos));
+    const photos = snap.photos.filter(p => used.has(p.id));
+    count = all.length;
+    missing = used.size - photos.length;
     const payload = {
-      entries,
-      photos: await Promise.all(photos.filter(p => used.has(p.id))
-        .map(async p => ({ id: p.id, data: await blobToDataURL(p.blob) }))),
+      entries: all,
+      photos: await Promise.all(photos.map(async p => ({ id: p.id, data: await blobToDataURL(p.blob) }))),
     };
-    const head = { app: APP_ID, format: 1, exported: new Date().toISOString() };
+    const head = { app: APP_ID, format: 1, exported: takenAt };
     const content = password
       ? { ...head, encrypted: true, ...(await encryptText(JSON.stringify(payload), password)) }
       : { ...head, encrypted: false, ...payload };
@@ -697,17 +872,22 @@ async function createBackup() {
   }
   // iPhone only allows sharing right after a tap, so ask for one more tap.
   const size = file.size > 1e6 ? (file.size / 1e6).toFixed(1) + ' MB' : Math.ceil(file.size / 1e3) + ' KB';
-  openSheet(`<h3>Backup ready</h3>
-    <p>${esc(file.name)} (${size})${password ? ' – locked with your password' : ''}.<br>
-      Choose “Save to Files” and pick iCloud Drive.</p>
+  const drafts = listDrafts().length;
+  openSheet(`<h3>${missing ? 'Backup ready, but not complete' : 'Backup ready'}</h3>
+    <p>${plural(count, 'entry', 'entries')} · ${size} · ${password ? 'locked with your password' : 'not locked'}<br>${esc(file.name)}</p>
+    ${missing ? `<p>⚠️ ${plural(missing, 'photo is', 'photos are')} missing on this device and not in this file. Keep your older backups.</p>` : ''}
+    ${drafts ? `<p>${plural(drafts, 'unsaved draft is', 'unsaved drafts are')} not included.</p>` : ''}
+    <p>Save it in a private place outside this device, for example Proton Drive.</p>
     <button class="primary" id="share-btn">Save backup file</button>
     <button class="secondary" id="share-cancel">Cancel</button>`);
   $('#share-cancel').onclick = closeSheet;
   $('#share-btn').onclick = async () => {
-    if (await saveFile(file)) {
-      storageSet(LAST_BACKUP_KEY, new Date().toISOString());
+    const how = await saveFile(file);
+    if (how) {
+      storageSet(LAST_BACKUP_KEY, takenAt);
       closeSheet();
-      toast('Backup saved');
+      toast(how === 'shared' ? 'File handed over. Please check that it arrived.' : 'Download started. Please check that it arrived.');
+      await refreshEntries();
       render();
     }
   };
@@ -718,7 +898,7 @@ async function saveFile(file) {
     try {
       // No title: iOS would save it as an extra "Text.txt" file.
       await navigator.share({ files: [file] });
-      return true;
+      return 'shared';
     } catch (e) {
       if (e.name === 'AbortError') return false;
     }
@@ -730,7 +910,7 @@ async function saveFile(file) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-  return true;
+  return 'downloaded';
 }
 
 async function restoreBackup(file) {
@@ -752,26 +932,50 @@ async function restoreBackup(file) {
     closeSheet();
   }
   if (!Array.isArray(payload.entries) || !Array.isArray(payload.photos)) { alert('This backup file is damaged.'); return; }
-  const known = new Set(entries.map(e => e.id));
-  const fresh = payload.entries.filter(e => !known.has(e.id)).length;
-  if (!confirm(`This backup has ${payload.entries.length} entries (${fresh} not on this device yet).\n\n`
-    + 'Restore them? Entries that exist in both places are replaced by the backup version. Nothing else is removed.')) return;
+  const incoming = payload.entries.filter(e => e && typeof e.id === 'string' && !isNaN(new Date(e.date))).map(normalize);
+  // Photos must be inside the file itself. Web addresses are never opened.
+  const photos = payload.photos.filter(p => p && typeof p.id === 'string'
+    && /^data:image\/[a-z0-9.+-]+;base64,/i.test(p.data));
+  if (incoming.length !== payload.entries.length || photos.length !== payload.photos.length) {
+    alert('This backup file is damaged or was changed. Nothing was restored.');
+    return;
+  }
+  await refreshEntries();
+  // If an entry exists in both places, the newer version wins.
+  const known = new Map(entries.map(e => [e.id, e]));
+  const fresh = incoming.filter(e => !known.has(e.id));
+  const newer = incoming.filter(e => known.has(e.id) && new Date(e.updated) > new Date(known.get(e.id).updated));
+  const use = [...fresh, ...newer];
+  // Also bring back photos that are missing on this device.
+  const have = new Set(await DB.keys('photos'));
+  const wanted = new Set(use.flatMap(e => e.photos));
+  for (const e of entries) for (const p of e.photos) if (!have.has(p)) wanted.add(p);
+  const usePhotos = photos.filter(p => wanted.has(p.id));
+  if (!use.length && !usePhotos.length) { alert('Everything in this backup is already on this device.'); return; }
+  const kept = incoming.length - use.length;
+  const inFile = new Set(photos.map(p => p.id));
+  const healed = usePhotos.filter(p => !use.some(e => e.photos.includes(p.id))).length;
+  const missing = [...new Set(use.flatMap(e => e.photos))].filter(p => !inFile.has(p) && !have.has(p)).length;
+  if (!confirm(`This backup has ${incoming.length} entries.\n\n`
+    + `New: ${fresh.length}\nReplaced here by a newer version: ${newer.length}\nStay as they are: ${kept}\n\n`
+    + (healed ? `Missing photos that come back: ${healed}\n\n` : '')
+    + (missing ? `⚠️ ${plural(missing, 'photo is', 'photos are')} missing from this file. The text comes back without ${missing === 1 ? 'it' : 'them'}.\n\n` : '')
+    + 'Restore now? Nothing on this device is removed.')) return;
   openSheet(`<h3>Restoring…</h3><p>Please keep the app open.</p>`);
   try {
-    for (const p of payload.photos) {
-      const blob = await (await fetch(p.data)).blob();
-      await DB.put('photos', { id: p.id, blob });
-      forgetPhoto(p.id);
-    }
-    for (const e of payload.entries) await DB.put('entries', normalize(e));
+    const blobs = [];
+    for (const p of usePhotos) blobs.push({ id: p.id, blob: await (await fetch(p.data)).blob() });
+    await DB.putAll(use, blobs);
+    [...photoURLs.keys()].forEach(forgetPhoto);
     await loadEntries();
     askPersist();
     closeSheet();
-    toast(`Restored ${payload.entries.length} entries`);
+    toast(`Restored ${[use.length && plural(use.length, 'entry', 'entries'), healed && plural(healed, 'missing photo', 'missing photos')].filter(Boolean).join(' and ')}`
+      + (missing ? `, but ${plural(missing, 'photo is', 'photos are')} missing` : ''));
     render();
   } catch (e) {
     closeSheet();
-    alert('Restoring stopped with an error: ' + (e && e.message ? e.message : e));
+    alert('Nothing was restored because of an error: ' + (e && e.message ? e.message : e));
   }
 }
 
@@ -808,6 +1012,17 @@ const actions = {
   month(el) {
     const m = state.calMonth;
     state.calMonth = new Date(m.getFullYear(), m.getMonth() + Number(el.dataset.step), 1);
+    // The selected day always belongs to the month on screen:
+    // today, otherwise the newest day with an entry, otherwise the 1st.
+    const first = dayKey(state.calMonth);
+    const today = dayKey(new Date());
+    const written = entries.map(e => dayKey(e.date)).find(k => k.slice(0, 7) === first.slice(0, 7));
+    state.calDay = today.slice(0, 7) === first.slice(0, 7) ? today : written || first;
+    renderCalendar();
+  },
+  calToday() {
+    state.calMonth = null;
+    state.calDay = null;
     renderCalendar();
   },
   pickDay(el) {
@@ -837,6 +1052,14 @@ $('#tabbar a[data-tab="journal"]').addEventListener('click', () => {
 
 window.addEventListener('hashchange', () => { navCount++; closeSheet(); render(); });
 
+// Coming back to the app: show the new day and anything another window has changed.
+document.addEventListener('visibilitychange', async () => {
+  if (document.visibilityState !== 'visible' || !state.today) return;
+  const changed = await refreshEntries().catch(() => false);
+  if (editor || overlay.classList.contains('open')) return;
+  if (changed || state.today !== dayKey(new Date())) render();
+});
+
 // ---------------------------------------------------------------------
 // Start
 // ---------------------------------------------------------------------
@@ -849,6 +1072,7 @@ window.addEventListener('hashchange', () => { navCount++; closeSheet(); render()
       <b>The journal could not be opened</b><p class="muted">${esc(e && e.message ? e.message : e)}</p></div>`;
     return;
   }
+  moveOldDraft();
   render();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 })();
