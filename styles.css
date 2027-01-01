@@ -305,3 +305,14 @@ main { max-width: 700px; margin: 0 auto; padding: 4px 16px 84px; }
   opacity: 0; pointer-events: none; transition: opacity 0.25s;
 }
 #toast.show { opacity: 1; }
+
+/* ---------- Lock ---------- */
+body.locked #tabbar, body.locked #fab { display: none; }
+body.covered::after { content: ''; position: fixed; inset: 0; z-index: 50; background: var(--bg); }
+.lock { max-width: 360px; margin: 0 auto; padding: 12vh 8px 0; text-align: center; }
+.lock input {
+  display: block; width: 100%; margin-top: 18px; padding: 13px; border: 0; border-radius: 12px;
+  background: var(--card); color: var(--text); font: inherit; text-align: center; outline: none;
+}
+.lock-error, .sheet .lock-error { margin: 8px 0 0; min-height: 21px; color: var(--danger); font-size: 15px; }
+.show-pw { display: block; margin: 6px auto 0; padding: 10px; border: 0; background: none; color: var(--accent-text); font-size: 15px; }

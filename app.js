@@ -2,6 +2,7 @@
 // Journal – a private diary web app.
 // Everything you write is stored only on this device (in the browser's IndexedDB).
 // Nothing is ever sent to a server. Backups are files you save yourself.
+// With a password set, entries, photos and drafts are stored encrypted (see "Protection").
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const view = $('#view');
@@ -9,10 +10,12 @@ const topbar = $('#topbar');
 const overlay = $('#overlay');
 
 const APP_ID = 'my-journal';
-const DRAFT_PREFIX = 'journal-draft:';     // one draft per entry, plus one for a new entry
+const DRAFT_PREFIX = 'journal-draft:';     // drafts of versions 2 to 4, moved to the database at the start
 const OLD_DRAFT_KEY = 'journal-draft';     // used by version 1
 const LAST_BACKUP_KEY = 'journal-last-backup';
 const BACKUP_REMIND_DAYS = 7;
+const LOCK_AFTER_MINUTES = 5;              // in the background
+const MIN_PASSWORD = 12;
 
 const MOODS = [
   { v: 1, e: '😞', l: 'Awful' },
@@ -87,69 +90,211 @@ function storageSet(key, val) { try { localStorage.setItem(key, val); return tru
 function storageDel(key) { try { localStorage.removeItem(key); } catch (e) { /* ignore */ } }
 
 // ---------------------------------------------------------------------
-// Database (IndexedDB): "entries" and "photos"
+// Protection: everything is encrypted with a random key (AES-256-GCM). That key is
+// stored only in a locked form (the "vault"), which opens with the password.
+// The open key lives in memory only, so closing or reloading the app locks it.
+// ---------------------------------------------------------------------
+
+let session = null;    // { vid, key, passKey, salt, rounds } while a protected journal is open
+let locked = false;    // the journal is protected and the password was not entered yet
+let busy = 0;          // backup, restore or encryption is running: do not lock now
+let unreadable = 0;    // stored entries that could not be decrypted
+
+const PBKDF2_ROUNDS = 600000;
+const MAX_ROUNDS = 5000000;
+const bytes = text => new TextEncoder().encode(text);
+const randomBytes = n => crypto.getRandomValues(new Uint8Array(n));
+const normalPassword = p => p.normalize('NFKC'); // the same letters on every keyboard
+
+async function deriveKey(password, salt, rounds) {
+  if (!Number.isInteger(rounds) || rounds < 1 || rounds > MAX_ROUNDS) throw new Error('unknown password settings');
+  const base = await crypto.subtle.importKey('raw', bytes(password), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: rounds, hash: 'SHA-256' },
+    base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+const importKey = raw => crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
+
+// Each record is tied to its place (store and id), so records cannot be swapped unnoticed.
+const label = (store, id) => bytes(`journal:${store}:${id}`);
+async function seal(store, value, key = session && session.key) {
+  if (!key) return value;
+  const plain = store === 'photos' ? await value.blob.arrayBuffer() : bytes(JSON.stringify(value));
+  const iv = randomBytes(12);
+  const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: label(store, value.id) }, key, plain);
+  return { id: value.id, iv, data, ...(store === 'photos' ? { type: value.blob.type } : {}) };
+}
+async function unseal(store, rec) {
+  if (!rec || !rec.iv) return rec; // not encrypted
+  if (!session) throw new Error('The journal is locked.');
+  const plain = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: rec.iv, additionalData: label(store, rec.id) }, session.key, rec.data);
+  return store === 'photos' ? { id: rec.id, blob: new Blob([plain], { type: rec.type || 'image/jpeg' }) }
+    : JSON.parse(new TextDecoder().decode(plain));
+}
+
+// ---------------------------------------------------------------------
+// Database (IndexedDB): "entries", "photos", "drafts" and "meta" (the vault)
 // ---------------------------------------------------------------------
 
 const DB = (() => {
   let opening;
   function open() {
     if (!opening) opening = new Promise((resolve, reject) => {
-      const req = indexedDB.open('journal', 1);
+      const req = indexedDB.open('journal', 2);
       req.onupgradeneeded = () => {
         const db = req.result;
-        db.createObjectStore('entries', { keyPath: 'id' });
-        db.createObjectStore('photos', { keyPath: 'id' });
+        for (const name of ['entries', 'photos', 'drafts', 'meta']) {
+          if (!db.objectStoreNames.contains(name)) db.createObjectStore(name, { keyPath: 'id' });
+        }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
+      req.onblocked = () => {
+        view.innerHTML = `<div class="empty"><div class="empty-icon">🪟</div><b>Journal is open in another window</b>
+          <p class="muted">Please close the other window, so this one can finish the update.</p></div>`;
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => { db.close(); opening = null; }; // let a newer version update
+        resolve(db);
+      };
+      req.onerror = () => { opening = null; reject(req.error); };
     });
     return opening;
   }
-  async function run(store, mode, fn) {
+  async function read(stores, fn) {
     const db = await open();
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(store, mode);
-      const req = fn(tx.objectStore(store));
-      let result;
-      if (req) req.onsuccess = () => { result = req.result; };
-      tx.oncomplete = () => resolve(result);
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error);
+      const tx = db.transaction(stores, 'readonly');
+      const reqs = [].concat(fn(tx));
+      tx.oncomplete = () => resolve(reqs.map(r => r.result));
+      tx.onerror = tx.onabort = () => reject(tx.error);
+    });
+  }
+  // Every change first checks that the protection is still the one this window knows.
+  // Otherwise a second window could write readable text into a protected journal.
+  async function write(stores, fn) {
+    const db = await open();
+    const mine = session ? session.vid : null;
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction([...stores, 'meta'], 'readwrite');
+      let changed = false;
+      const check = tx.objectStore('meta').get('vault');
+      check.onsuccess = () => {
+        if ((check.result ? check.result.vid : null) !== mine) { changed = true; tx.abort(); } else fn(tx);
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = tx.onabort = () => reject(changed
+        ? new Error('The protection was changed in another window. Please close the app and open it again.') : tx.error);
     });
   }
   return {
-    all: store => run(store, 'readonly', s => s.getAll()),
-    get: (store, id) => run(store, 'readonly', s => s.get(id)),
-    put: (store, value) => run(store, 'readwrite', s => s.put(value)),
-    del: (store, id) => run(store, 'readwrite', s => s.delete(id)),
-    keys: store => run(store, 'readonly', s => s.getAllKeys()),
+    // All readable records, plus how many could not be decrypted.
+    async all(store) {
+      const [recs] = await read([store], tx => tx.objectStore(store).getAll());
+      const done = await Promise.allSettled(recs.map(r => unseal(store, r)));
+      const list = done.filter(d => d.status === 'fulfilled').map(d => d.value);
+      return { list, failed: recs.length - list.length };
+    },
+    async get(store, id) { return unseal(store, (await read([store], tx => tx.objectStore(store).get(id)))[0]); },
+    async raw(store, id) { return (await read([store], tx => tx.objectStore(store).get(id)))[0]; },
+    async put(store, value) {
+      const rec = await seal(store, value);
+      return write([store], tx => tx.objectStore(store).put(rec));
+    },
+    del: (store, id) => write([store], tx => tx.objectStore(store).delete(id)),
+    async keys(store) { return (await read([store], tx => tx.objectStore(store).getAllKeys()))[0]; },
     // Entries and photos from exactly the same moment (for backups).
     async snapshot() {
-      const db = await open();
-      return new Promise((resolve, reject) => {
-        const tx = db.transaction(['entries', 'photos'], 'readonly');
-        const e = tx.objectStore('entries').getAll();
-        const p = tx.objectStore('photos').getAll();
-        tx.oncomplete = () => resolve({ entries: e.result, photos: p.result });
-        tx.onerror = tx.onabort = () => reject(tx.error);
-      });
+      const [e, p] = await read(['entries', 'photos'], tx =>
+        [tx.objectStore('entries').getAll(), tx.objectStore('photos').getAll()]);
+      const openAll = async (store, recs) => {
+        const done = await Promise.allSettled(recs.map(r => unseal(store, r)));
+        return done.filter(d => d.status === 'fulfilled').map(d => d.value);
+      };
+      const entryList = await openAll('entries', e);
+      return { entries: entryList, photos: await openAll('photos', p), failed: e.length - entryList.length };
     },
     // Write everything or nothing (for restoring).
     async putAll(entryList, photoList) {
-      const db = await open();
-      return new Promise((resolve, reject) => {
-        const tx = db.transaction(['entries', 'photos'], 'readwrite');
-        for (const p of photoList) tx.objectStore('photos').put(p);
-        for (const e of entryList) tx.objectStore('entries').put(e);
-        tx.oncomplete = () => resolve();
-        tx.onerror = tx.onabort = () => reject(tx.error);
+      const p = await Promise.all(photoList.map(x => seal('photos', x)));
+      const e = await Promise.all(entryList.map(x => seal('entries', x)));
+      return write(['entries', 'photos'], tx => {
+        for (const x of p) tx.objectStore('photos').put(x);
+        for (const x of e) tx.objectStore('entries').put(x);
+      });
+    },
+    async vault() { return (await read(['meta'], tx => tx.objectStore('meta').get('vault')))[0] || null; },
+    putVault: vault => write([], tx => tx.objectStore('meta').put(vault)),
+    // Only changes the mark, so a password changed at the same moment is kept.
+    markConverted: () => write([], tx => {
+      const s = tx.objectStore('meta');
+      const now = s.get('vault');
+      now.onsuccess = () => s.put({ ...now.result, converted: true });
+    }),
+    // Replace a readable record by its encrypted copy, unless it was deleted or replaced meanwhile.
+    async lockRecord(store, rec) {
+      return write([store], tx => {
+        const s = tx.objectStore(store);
+        const now = s.get(rec.id);
+        now.onsuccess = () => { if (now.result && !now.result.iv) s.put(rec); };
       });
     },
   };
 })();
 
+async function makeVault(password, rawKey, vid, converted) {
+  const salt = randomBytes(16), iv = randomBytes(12);
+  const passKey = await deriveKey(normalPassword(password), salt, PBKDF2_ROUNDS);
+  const wrapped = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: label('meta', vid) }, passKey, rawKey);
+  return { id: 'vault', vid, kdf: 'PBKDF2-SHA256', rounds: PBKDF2_ROUNDS, salt, iv, wrapped, converted };
+}
+// Opens the vault. Returns null if the password is wrong.
+async function openVault(vault, password) {
+  const passKey = await deriveKey(normalPassword(password), vault.salt, vault.rounds);
+  let raw;
+  try {
+    raw = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: vault.iv, additionalData: label('meta', vault.vid) }, passKey, vault.wrapped);
+  } catch (e) { return null; }
+  return { raw, session: { vid: vault.vid, key: await importKey(raw), passKey, salt: vault.salt, rounds: vault.rounds } };
+}
+
+// Encrypt everything that is still readable. Goes record by record, so it can be
+// interrupted at any time and carries on at the next unlock. Returns how many are left.
+async function encryptStored(progress = () => {}) {
+  const todo = [];
+  for (const store of ['entries', 'drafts', 'photos']) for (const id of await DB.keys(store)) todo.push([store, id]);
+  let left = 0, n = 0;
+  for (const [store, id] of todo) {
+    try {
+      const rec = await DB.raw(store, id);
+      if (rec && !rec.iv) {
+        const closed = await seal(store, rec);
+        await unseal(store, closed); // only replace the original if the copy really opens again
+        await DB.lockRecord(store, closed);
+      }
+    } catch (e) { left++; }
+    progress(++n, todo.length);
+  }
+  if (!left) await DB.markConverted();
+  return left;
+}
+
+const channel = 'BroadcastChannel' in window ? new BroadcastChannel('journal') : null;
+// The protection was changed in another window: start again with the new one.
+if (channel) channel.onmessage = reloadSafely;
+
+// Reloading removes the key and everything readable from memory. Drafts are kept.
+function lockNow() { if (session) reloadSafely(); }
+async function reloadSafely() {
+  document.body.classList.add('covered');
+  const settled = (async () => { await photoWork; await draftWork; })().catch(() => {});
+  await Promise.race([settled, new Promise(r => setTimeout(r, 15000))]);
+  location.reload();
+}
+
 async function loadEntries() {
-  entries = (await DB.all('entries')).map(normalize);
+  const { list, failed } = await DB.all('entries');
+  entries = list.map(normalize);
+  unreadable = failed;
   sortEntries();
 }
 // What we know about each photo: where (lat, lon) and when (taken) it was made.
@@ -197,7 +342,7 @@ function askPersist() {
 const photoURLs = new Map();
 async function photoURL(id) {
   if (!photoURLs.has(id)) {
-    const p = await DB.get('photos', id);
+    const p = await DB.get('photos', id).catch(() => null);
     photoURLs.set(id, p ? URL.createObjectURL(p.blob) : '');
   }
   return photoURLs.get(id);
@@ -325,6 +470,7 @@ function setTab(tab) {
 }
 
 function render() {
+  if (locked) { renderLock(); return; }
   const [name = '', a = '', ] = location.hash.replace(/^#\/?/, '').split('/');
   window.scrollTo(0, 0);
   if (!['new', 'edit', 'draft'].includes(name)) editor = null;
@@ -387,6 +533,15 @@ function backupBanner() {
     <button class="primary" data-action="backup">Save a backup now</button></div>`;
 }
 
+function protectBanner() {
+  const warn = unreadable ? `<div class="banner warn"><b>${plural(unreadable, 'entry', 'entries')} could not be opened</b>
+    <span class="small">The stored data is damaged. Nothing was deleted. Keep your older backups: restoring one can bring the text back.</span></div>` : '';
+  if (session || !crypto.subtle) return warn;
+  return `${warn}<div class="banner"><b>Lock your journal</b>
+    <span class="small">Set a password, so nobody else can read your entries and photos.</span>
+    <button class="primary" data-action="protect">Set a password</button></div>`;
+}
+
 // Writing that was started but not saved.
 function unfinished() {
   const rows = listDrafts().map(d => {
@@ -426,7 +581,7 @@ function renderTimeline() {
 
 function renderList() {
   const q = state.query.trim().toLowerCase();
-  $('#extras').innerHTML = q ? '' : unfinished() + backupBanner() + onThisDay();
+  $('#extras').innerHTML = q ? '' : unfinished() + protectBanner() + backupBanner() + onThisDay();
   const list = q ? entries.filter(e => matches(e, q)) : entries;
   let html = '';
   if (!entries.length) {
@@ -509,7 +664,7 @@ async function deleteEntry(id) {
   await DB.del('entries', id);
   const draft = readDraft(id);
   if (draft) for (const p of draft.added) { await DB.del('photos', p); forgetPhoto(p); }
-  storageDel(DRAFT_PREFIX + id);
+  storeDraft(id, null);
   entries = entries.filter(x => x.id !== id);
   toast('Entry deleted');
   goBack();
@@ -521,28 +676,51 @@ async function deleteEntry(id) {
 
 // Drafts: text and photo ids that are not saved yet. They survive closing the app.
 // A new entry has its own draft ("new:..."), an edited entry uses the entry's id.
+// They are kept in memory and written to the database (encrypted, if protected) right away.
+const drafts = new Map();
+const draftQueue = new Map();
+let draftWork = Promise.resolve();
+let draftWriting = false;
+let draftWarned = false;
+
+function storeDraft(key, draft) {
+  const copy = draft && JSON.parse(JSON.stringify(draft));
+  if (copy) drafts.set(key, copy); else drafts.delete(key);
+  draftQueue.set(key, copy);
+  if (!draftWriting) { draftWriting = true; draftWork = writeDrafts(); }
+}
+async function writeDrafts() {
+  while (draftQueue.size) {
+    const [key, draft] = draftQueue.entries().next().value;
+    draftQueue.delete(key);
+    try {
+      if (draft) await DB.put('drafts', { id: key, draft });
+      else await DB.del('drafts', key);
+    } catch (e) {
+      if (!draftWarned) { draftWarned = true; toast('This text cannot be kept as a draft. Please save it before leaving.'); }
+    }
+  }
+  draftWriting = false;
+}
+async function loadDrafts() {
+  await draftWork;
+  const { list } = await DB.all('drafts');
+  drafts.clear();
+  for (const d of list) drafts.set(d.id, d.draft);
+}
 function readDraft(key) {
-  try {
-    const d = JSON.parse(storageGet(DRAFT_PREFIX + key) || 'null');
-    if (!d) return null;
-    const list = v => (Array.isArray(v) ? v : []);
-    return {
-      ...d, key, date: d.date || toLocalInput(new Date()), title: d.title || '', text: d.text || '', tags: d.tags || '',
-      mood: d.mood || null, photos: Array.isArray(d.photos) ? d.photos : null, added: list(d.added), removed: list(d.removed),
-    };
-  } catch (e) { return null; }
+  const d = drafts.get(key);
+  if (!d) return null;
+  const list = v => (Array.isArray(v) ? v : []);
+  return {
+    ...d, key, date: d.date || toLocalInput(new Date()), title: d.title || '', text: d.text || '', tags: d.tags || '',
+    mood: d.mood || null, photos: Array.isArray(d.photos) ? d.photos : null, added: list(d.added), removed: list(d.removed),
+  };
 }
 const hasContent = d => !!(d.title.trim() || d.text.trim() || d.tags.trim() || d.mood || (d.photos || []).length);
 
 function listDrafts() {
-  const keys = [];
-  try {
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      if (k.startsWith(DRAFT_PREFIX)) keys.push(k.slice(DRAFT_PREFIX.length));
-    }
-  } catch (e) { /* no storage */ }
-  return keys.map(readDraft)
+  return [...drafts.keys()].map(readDraft)
     .filter(d => d && (d.key.startsWith('new:') ? hasContent(d) : entries.some(e => e.id === d.key)))
     .map(d => ({ ...d, photos: d.photos || [] }))
     .sort((a, b) => (a.date < b.date ? 1 : -1));
@@ -554,23 +732,29 @@ function draftForDay(day) {
 
 function saveDraft(ed = editor) {
   const { session, id, date, title, text, mood, tags, photos, photoInfo } = ed;
-  if (ed.isNew && !ed.loading && !hasContent(ed)) { storageDel(DRAFT_PREFIX + ed.key); return; }
-  const ok = storageSet(DRAFT_PREFIX + ed.key, JSON.stringify({
+  if (ed.isNew && !ed.loading && !hasContent(ed)) { if (drafts.has(ed.key)) storeDraft(ed.key, null); return; }
+  storeDraft(ed.key, {
     session, id, date: date || ed.startDate, title, text, mood, tags, photos, photoInfo, added: [...ed.added], removed: [...ed.removed],
-  }));
-  if (!ok && !ed.warned) { ed.warned = true; toast('This text cannot be kept as a draft. Please save it before leaving.'); }
+  });
 }
-// Version 1 kept a single draft; move it to the new place.
-function moveOldDraft() {
-  try {
-    const old = JSON.parse(storageGet(OLD_DRAFT_KEY) || 'null');
-    if (old && old.key) {
-      const session = newId();
-      const key = old.key === 'new' ? 'new:' + session : old.key;
-      if (!storageGet(DRAFT_PREFIX + key) && !storageSet(DRAFT_PREFIX + key, JSON.stringify({ ...old, session }))) return;
-    }
-  } catch (e) { /* ignore a broken draft */ }
-  storageDel(OLD_DRAFT_KEY);
+// Earlier versions kept drafts in the browser's simple storage, which cannot be encrypted.
+async function moveOldDrafts() {
+  const move = async (from, key, draft) => {
+    await DB.put('drafts', { id: key, draft });
+    storageDel(from); // only after the copy is safe
+  };
+  const names = [];
+  try { for (let i = 0; i < localStorage.length; i++) names.push(localStorage.key(i)); } catch (e) { return; }
+  for (const name of names) {
+    if (name !== OLD_DRAFT_KEY && !name.startsWith(DRAFT_PREFIX)) continue;
+    let d = null;
+    try { d = JSON.parse(storageGet(name) || 'null'); } catch (e) { /* a broken draft */ }
+    if (!d || typeof d !== 'object') { storageDel(name); continue; }
+    if (name !== OLD_DRAFT_KEY) { await move(name, name.slice(DRAFT_PREFIX.length), d); continue; }
+    if (!d.key) { storageDel(name); continue; }
+    const number = newId(); // version 1 had a single draft
+    await move(name, d.key === 'new' ? 'new:' + number : d.key, { ...d, session: number });
+  }
 }
 
 let photoWork = Promise.resolve();   // photos that are still being prepared
@@ -785,7 +969,7 @@ async function saveEntry() {
     return;
   }
   closedSessions.add(ed.session);
-  storageDel(DRAFT_PREFIX + ed.key);
+  storeDraft(ed.key, null);
   askPersist();
   // Only now that the entry is safe, clean up the photos that were taken out.
   for (const pid of ed.removed) { await DB.del('photos', pid).catch(() => {}); forgetPhoto(pid); }
@@ -802,7 +986,7 @@ async function cancelEdit() {
   readEditor();
   if (ed.dirty && !confirm('Discard your changes?')) return;
   closedSessions.add(ed.session);
-  storageDel(DRAFT_PREFIX + ed.key);
+  storeDraft(ed.key, null);
   editor = null;
   goBack();
   for (const pid of ed.added) { await DB.del('photos', pid); forgetPhoto(pid); }
@@ -900,14 +1084,23 @@ async function renderSettings() {
     <p class="section-foot">${last
       ? `Last backup: ${fmtLong(last)}, ${fmtTime(last)}. ${changed ? `${plural(changed, 'entry has', 'entries have')} been added or edited since.` : 'Nothing was added or edited since.'}`
       : 'You have not saved a backup on this device yet.'}<br>
-      Keep the file somewhere other than this device, and check that it arrived. Without a password, anyone who gets the file can read it.
+      Keep the file somewhere other than this device, and check that it arrived. ${session
+      ? 'The file is locked with your journal password. Older files keep the password they were saved with, or none.'
+      : 'Without a password, anyone who gets the file can read it.'}
       Restoring never removes entries, and the newer version of an entry is kept.</p>
 
-    <div class="section-head">Privacy</div>
-    <div class="card"><div class="row small">
-      Your journal is stored on this device, in this app. It is not sent to any server.
-      It is not locked yet: anyone who can use this device unlocked can read it.
-    </div></div>
+    <div class="section-head">Protection</div>
+    <div class="card">${session ? `
+      <button class="row action" data-action="lock">🔒 Lock now</button>
+      <button class="row action" data-action="changePassword">Change password</button>` : crypto.subtle ? `
+      <button class="row action" data-action="protect">🔒 Set a password</button>` : ''}
+      <div class="row small">${session
+        ? `Your entries, photos and drafts are stored encrypted on this device and are not sent to any server.
+           The app locks when it is closed, and after ${LOCK_AFTER_MINUTES} minutes in the background.`
+        : `Your journal is stored on this device, in this app. It is not sent to any server.
+           It is not locked yet: anyone who can use this device unlocked can read it.`}</div>
+    </div>
+    ${session ? '<p class="section-foot">If you forget the password, nobody can open your journal or its locked backups.</p>' : ''}
     <p class="section-foot">⚠️ Deleting the app icon or clearing the website data deletes the journal.
       Without a backup it cannot be brought back. Updates install themselves.<br>
       Protected from automatic clean-up by the browser: ${persisted ? 'yes' : 'no'}.</p>`;
@@ -915,7 +1108,7 @@ async function renderSettings() {
   $('#restore-file').addEventListener('change', ev => {
     const f = ev.target.files[0];
     ev.target.value = '';
-    if (f) restoreBackup(f);
+    if (f) whileBusy(restoreBackup)(f);
   });
 }
 
@@ -929,26 +1122,28 @@ const blobToDataURL = blob => new Promise((resolve, reject) => {
 const bufToB64 = async buf => (await blobToDataURL(new Blob([buf]))).split(',')[1];
 const b64ToBuf = async b64 => (await fetch('data:application/octet-stream;base64,' + b64)).arrayBuffer();
 
-const PBKDF2_ROUNDS = 310000;
-async function deriveKey(password, salt, rounds) {
-  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
-  return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: rounds, hash: 'SHA-256' },
-    base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+// The file holds everything except the password: how the key is made, and the locked text.
+async function lockText(text, key, salt, rounds) {
+  const iv = randomBytes(12);
+  const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, bytes(text));
+  return { cipher: 'AES-256-GCM', kdf: 'PBKDF2-SHA256', rounds,
+    salt: await bufToB64(salt), iv: await bufToB64(iv), data: await bufToB64(data) };
 }
 async function encryptText(text, password) {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await deriveKey(password, salt, PBKDF2_ROUNDS);
-  const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(text));
-  return { cipher: 'AES-256-GCM', kdf: 'PBKDF2-SHA256', rounds: PBKDF2_ROUNDS,
-    salt: await bufToB64(salt), iv: await bufToB64(iv), data: await bufToB64(data) };
+  const salt = randomBytes(16);
+  return lockText(text, await deriveKey(normalPassword(password), salt, PBKDF2_ROUNDS), salt, PBKDF2_ROUNDS);
+}
+async function unlockText(obj, key) {
+  const iv = new Uint8Array(await b64ToBuf(obj.iv));
+  return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, await b64ToBuf(obj.data)));
 }
 async function decryptText(obj, password) {
   const salt = new Uint8Array(await b64ToBuf(obj.salt));
-  const iv = new Uint8Array(await b64ToBuf(obj.iv));
-  const key = await deriveKey(password, salt, obj.rounds || PBKDF2_ROUNDS);
-  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, await b64ToBuf(obj.data));
-  return new TextDecoder().decode(plain);
+  const rounds = obj.rounds || 310000;
+  try { return await unlockText(obj, await deriveKey(normalPassword(password), salt, rounds)); } catch (e) {
+    if (normalPassword(password) === password) throw e;
+    return unlockText(obj, await deriveKey(password, salt, rounds)); // files from before version 5
+  }
 }
 
 // Bottom sheet helpers
@@ -956,9 +1151,11 @@ function openSheet(html) {
   overlay.className = 'open';
   overlay.innerHTML = `<div class="sheet">${html}</div>`;
 }
+let sheetClosed = null; // tells a waiting question that its sheet was closed
 function closeSheet() {
   overlay.className = '';
   overlay.innerHTML = '';
+  if (sheetClosed) { const tell = sheetClosed; sheetClosed = null; tell(); }
 }
 overlay.addEventListener('click', ev => {
   if (ev.target.closest('.caption')) return; // the map link and the text stay usable
@@ -969,19 +1166,25 @@ function askBackupPassword() {
   return new Promise(resolve => {
     openSheet(`<form id="pw-form">
       <h3>Save a backup</h3>
-      <p>Optional: lock the file with a password. Without the password nobody – not even you – can open it,
-        so write it down somewhere safe. Leave empty for a normal backup.</p>
-      <input type="password" id="pw1" placeholder="Password (optional)" autocomplete="new-password">
+      <p>Choose a password for this file. Without it nobody – not even you – can open the file,
+        so write it down somewhere safe.</p>
+      <input type="password" id="pw1" placeholder="Password" autocomplete="new-password">
       <input type="password" id="pw2" placeholder="Repeat password" autocomplete="new-password">
-      <button class="primary" type="submit">Create backup</button>
+      <button class="primary" type="submit">Create locked backup</button>
+      <button class="secondary" type="button" id="pw-open">Save without a password</button>
       <button class="secondary" type="button" id="pw-cancel">Cancel</button>
     </form>`);
-    $('#pw-cancel').onclick = () => { closeSheet(); resolve(null); };
+    sheetClosed = () => resolve(null);
+    $('#pw-cancel').onclick = closeSheet;
     $('#pw-form').onsubmit = ev => {
       ev.preventDefault();
       const a = $('#pw1').value, b = $('#pw2').value;
+      if (!a) { toast('Please enter a password'); return; }
       if (a !== b) { toast('The two passwords are different'); return; }
       resolve(a);
+    };
+    $('#pw-open').onclick = () => {
+      if (confirm('Anyone who gets this file can read your journal. Save it without a password?')) resolve('');
     };
   });
 }
@@ -996,17 +1199,29 @@ function askRestorePassword() {
       <button class="secondary" type="button" id="pw-cancel">Cancel</button>
     </form>`);
     $('#pw1').focus();
-    $('#pw-cancel').onclick = () => { closeSheet(); resolve(null); };
+    sheetClosed = () => resolve(null);
+    $('#pw-cancel').onclick = closeSheet;
     $('#pw-form').onsubmit = ev => { ev.preventDefault(); resolve($('#pw1').value); };
   });
 }
 
+// While this runs, the app does not lock itself.
+const whileBusy = fn => async (...args) => {
+  busy++;
+  try { return await fn(...args); } finally { busy--; }
+};
+
 async function createBackup() {
   if (!(await DB.keys('entries')).length) { toast('There is nothing to back up yet'); return; }
-  const password = await askBackupPassword();
-  if (password === null) return;
+  if (session) {
+    const vault = await DB.vault(); // the password may have been changed in another window
+    if (!vault || String(vault.salt) !== String(session.salt)) { lockNow(); return; }
+  }
+  const password = session ? null : await askBackupPassword();
+  if (!session && password === null) return;
+  const isLocked = !!(session || password);
   openSheet(`<h3>Preparing backup…</h3><p>Packing your entries and photos.</p>`);
-  let file, count, missing;
+  let file, count, missing, failed;
   const takenAt = new Date().toISOString();
   try {
     // Always read what is really stored, not what this screen happens to show.
@@ -1015,16 +1230,18 @@ async function createBackup() {
     const used = new Set(all.flatMap(e => e.photos));
     const photos = snap.photos.filter(p => used.has(p.id));
     count = all.length;
+    failed = snap.failed;
     missing = used.size - photos.length;
     const payload = {
       entries: all,
       photos: await Promise.all(photos.map(async p => ({ id: p.id, data: await blobToDataURL(p.blob) }))),
     };
     const head = { app: APP_ID, format: 1, exported: takenAt };
-    const content = password
-      ? { ...head, encrypted: true, ...(await encryptText(JSON.stringify(payload), password)) }
+    const text = JSON.stringify(payload);
+    const content = isLocked
+      ? { ...head, encrypted: true, ...(session ? await lockText(text, session.passKey, session.salt, session.rounds) : await encryptText(text, password)) }
       : { ...head, encrypted: false, ...payload };
-    const name = `journal-backup-${dayKey(new Date())}${password ? '-locked' : ''}.json`;
+    const name = `journal-backup-${dayKey(new Date())}${isLocked ? '-locked' : ''}.json`;
     file = new File([JSON.stringify(content)], name, { type: 'application/json' });
   } catch (e) {
     closeSheet();
@@ -1034,9 +1251,10 @@ async function createBackup() {
   // iPhone only allows sharing right after a tap, so ask for one more tap.
   const size = file.size > 1e6 ? (file.size / 1e6).toFixed(1) + ' MB' : Math.ceil(file.size / 1e3) + ' KB';
   const drafts = listDrafts().length;
-  openSheet(`<h3>${missing ? 'Backup ready, but not complete' : 'Backup ready'}</h3>
-    <p>${plural(count, 'entry', 'entries')} · ${size} · ${password ? 'locked with your password' : 'not locked'}<br>${esc(file.name)}</p>
+  openSheet(`<h3>${missing || failed ? 'Backup ready, but not complete' : 'Backup ready'}</h3>
+    <p>${plural(count, 'entry', 'entries')} · ${size} · ${session ? 'locked with your journal password' : isLocked ? 'locked with your password' : 'not locked'}<br>${esc(file.name)}</p>
     ${missing ? `<p>⚠️ ${plural(missing, 'photo is', 'photos are')} missing on this device and not in this file. Keep your older backups.</p>` : ''}
+    ${failed ? `<p>⚠️ ${plural(failed, 'entry', 'entries')} could not be opened and ${failed === 1 ? 'is' : 'are'} not in this file. Keep your older backups.</p>` : ''}
     ${drafts ? `<p>${plural(drafts, 'unsaved draft is', 'unsaved drafts are')} not included.</p>` : ''}
     <p>Save it in a private place outside this device, for example Proton Drive.</p>
     <button class="primary" id="share-btn">Save backup file</button>
@@ -1080,17 +1298,24 @@ async function restoreBackup(file) {
   if (!obj || obj.app !== APP_ID) { alert('This is not a Journal backup file.'); return; }
   let payload = obj;
   if (obj.encrypted) {
-    const password = await askRestorePassword();
-    if (password === null) return;
-    openSheet('<h3>Unlocking…</h3>');
-    try {
-      payload = JSON.parse(await decryptText(obj, password));
-    } catch (e) {
-      closeSheet();
-      alert('Wrong password – the backup could not be opened.');
-      return;
+    payload = null;
+    // Saved with the password this journal uses now: no need to ask for it.
+    if (session && obj.rounds === session.rounds && obj.salt === await bufToB64(session.salt)) {
+      try { payload = JSON.parse(await unlockText(obj, session.passKey)); } catch (e) { /* ask below */ }
     }
-    closeSheet();
+    if (!payload) {
+      const password = await askRestorePassword();
+      if (password === null) return;
+      openSheet('<h3>Unlocking…</h3>');
+      try {
+        payload = JSON.parse(await decryptText(obj, password));
+      } catch (e) {
+        closeSheet();
+        alert('The backup could not be opened. The password is wrong or the file is damaged.');
+        return;
+      }
+      closeSheet();
+    }
   }
   if (!Array.isArray(payload.entries) || !Array.isArray(payload.photos)) { alert('This backup file is damaged.'); return; }
   const incoming = payload.entries.filter(e => e && typeof e.id === 'string' && !isNaN(new Date(e.date))).map(normalize);
@@ -1141,12 +1366,175 @@ async function restoreBackup(file) {
 }
 
 // ---------------------------------------------------------------------
+// Lock screen and password
+// ---------------------------------------------------------------------
+
+// The hidden name helps password managers to save and fill in the password.
+const PASSWORD_NAME = '<input type="text" name="username" autocomplete="username" value="Journal" hidden>';
+const passwordField = (id, text, kind) => `<input type="password" id="${id}" placeholder="${text}" autocomplete="${kind}"
+  autocapitalize="off" autocorrect="off" spellcheck="false">`;
+const SHOW_BUTTON = '<button class="show-pw" type="button" data-action="showPassword">Show password</button>';
+
+function renderLock() {
+  if ($('#unlock-form')) return;
+  document.body.classList.add('locked');
+  setTop('', 'Journal', '');
+  view.innerHTML = `<form id="unlock-form" class="lock">
+    <div class="empty-icon">🔒</div>
+    <b>Your journal is locked</b>
+    ${PASSWORD_NAME}
+    ${passwordField('unlock-pw', 'Password', 'current-password')}
+    <p class="lock-error" id="unlock-error" role="alert"></p>
+    <button class="primary" type="submit">Unlock</button>
+    ${SHOW_BUTTON}
+  </form>`;
+  $('#unlock-pw').focus();
+  $('#unlock-form').addEventListener('submit', ev => { ev.preventDefault(); unlock(); });
+}
+
+async function unlock() {
+  const field = $('#unlock-pw'), button = $('#unlock-form .primary'), error = $('#unlock-error');
+  if (button.disabled || !field.value) return;
+  button.disabled = true;
+  button.textContent = 'Unlocking…';
+  error.textContent = '';
+  try {
+    const opened = await openVault(await DB.vault(), field.value);
+    if (opened) {
+      session = opened.session;
+      field.value = '';
+      await openJournal();
+      return;
+    }
+    error.textContent = 'Wrong password. Please try again.';
+    field.select();
+  } catch (e) {
+    session = null;
+    error.textContent = 'The journal could not be opened: ' + (e && e.message ? e.message : e);
+  }
+  button.disabled = false;
+  button.textContent = 'Unlock';
+}
+
+function passwordProblem(a, b) {
+  if ([...a].length < MIN_PASSWORD) return `Please use at least ${MIN_PASSWORD} characters, for example four or five random words`;
+  if (new Set(a).size < 5) return 'This password is too easy to guess';
+  if (a !== b) return 'The two passwords are different';
+  return '';
+}
+
+// Ask for a new password. With "current", the present one is asked for as well.
+function askNewPassword(title, text, buttonText, current, submit) {
+  openSheet(`<form id="pw-form">
+    <h3>${title}</h3>${text}
+    ${PASSWORD_NAME}
+    ${current ? passwordField('pw0', 'Current password', 'current-password') : ''}
+    ${passwordField('pw1', 'New password', 'new-password')}
+    ${passwordField('pw2', 'Repeat new password', 'new-password')}
+    ${SHOW_BUTTON}
+    <p class="lock-error" id="pw-error" role="alert"></p>
+    <button class="primary" type="submit">${buttonText}</button>
+    <button class="secondary" type="button" id="pw-cancel">Cancel</button>
+  </form>`);
+  $('#pw-cancel').onclick = closeSheet;
+  $('#pw-form').onsubmit = async ev => {
+    ev.preventDefault();
+    const button = $('#pw-form .primary'), error = $('#pw-error');
+    if (button.disabled) return;
+    const problem = passwordProblem($('#pw1').value, $('#pw2').value);
+    error.textContent = problem;
+    if (problem) return;
+    button.disabled = true;
+    try {
+      error.textContent = (await submit($('#pw1').value, current ? $('#pw0').value : '')) || '';
+    } catch (e) {
+      error.textContent = 'This did not work: ' + (e && e.message ? e.message : e);
+    }
+    button.disabled = false;
+  };
+}
+
+const PASSWORD_ADVICE = `<p>Four or five random words are strong and easy to type. <b>Write the password on paper.</b>
+  If you forget it, nobody can open your journal – there is no way to reset it.</p>`;
+
+async function protect() {
+  if (session) return;
+  if (changedSinceBackup()) {
+    openSheet(`<h3>First save a backup</h3>
+      <p>Setting a password changes how everything is stored. A fresh backup keeps you safe if something goes wrong.</p>
+      <button class="primary" data-action="backup">Save a backup</button>
+      <button class="secondary" data-action="protectNow">Continue without</button>`);
+  } else protectNow();
+}
+
+function protectNow() {
+  askNewPassword('Lock your journal', PASSWORD_ADVICE, 'Lock my journal', false, whileBusy(async password => {
+    await photoWork;
+    await draftWork;
+    if (await DB.vault()) { location.reload(); return ''; } // already set in another window
+    const raw = randomBytes(32);
+    const vault = await makeVault(password, raw, newId(), false);
+    const opened = await openVault(vault, password); // make sure the password really opens it
+    if (!opened) throw new Error('the password could not be checked');
+    await DB.putVault(vault);
+    session = opened.session;
+    if (channel) channel.postMessage('changed');
+    openSheet('<h3>Encrypting your journal…</h3><p id="enc-progress">Please keep the app open.</p>');
+    const left = await encryptStored((n, all) => {
+      const p = $('#enc-progress');
+      if (p) p.textContent = `${n} of ${all} done. Please keep the app open.`;
+    });
+    await loadEntries();
+    askPersist();
+    render();
+    passwordDone('Your journal is locked', left);
+    return '';
+  }));
+}
+
+function changePassword() {
+  askNewPassword('Change password', PASSWORD_ADVICE, 'Change password', true, whileBusy(async (password, current) => {
+    const vault = await DB.vault();
+    const opened = await openVault(vault, current);
+    if (!opened) return 'The current password is wrong.';
+    const next = await makeVault(password, opened.raw, vault.vid, vault.converted);
+    const check = await openVault(next, password);
+    if (!check) throw new Error('the password could not be checked');
+    await DB.putVault(next);
+    session = check.session;
+    if (channel) channel.postMessage('changed');
+    passwordDone('Password changed', 0);
+    return '';
+  }));
+}
+
+function passwordDone(title, left) {
+  openSheet(`<h3>${title}</h3>
+    ${left ? `<p>⚠️ ${plural(left, 'item', 'items')} could not be encrypted yet. The app tries again at the next unlock.</p>` : ''}
+    <p>From now on, backups are locked with this password. Please save a new one now.
+      Older backup files do not change: those without a password can still be read by anyone who has them.</p>
+    <button class="primary" data-action="backup">Save a locked backup</button>
+    <button class="secondary" data-action="closeSheet">Later</button>`);
+}
+
+// ---------------------------------------------------------------------
 // Taps
 // ---------------------------------------------------------------------
 
 const actions = {
   back: goBack,
-  backup: createBackup,
+  backup: whileBusy(createBackup),
+  closeSheet,
+  protect,
+  protectNow,
+  changePassword,
+  lock: lockNow,
+  showPassword(el) {
+    const fields = el.closest('form').querySelectorAll('input[id]');
+    const show = fields[0].type === 'password';
+    fields.forEach(f => { f.type = show ? 'text' : 'password'; });
+    el.textContent = show ? 'Hide password' : 'Show password';
+  },
   saveEntry,
   cancelEdit,
   deleteEntry: el => deleteEntry(el.dataset.id),
@@ -1215,10 +1603,28 @@ $('#tabbar a[data-tab="journal"]').addEventListener('click', () => {
 window.addEventListener('hashchange', () => { navCount++; closeSheet(); render(); });
 
 // Coming back to the app: show the new day and anything another window has changed.
+// A protected journal is covered while it is in the background, and locked after a while.
+let hiddenSince = 0;
+let hiddenTimer;
+const lockIfIdle = () => { if (session && !busy) lockNow(); };
 document.addEventListener('visibilitychange', async () => {
-  if (document.visibilityState !== 'visible' || !state.today) return;
+  clearTimeout(hiddenTimer);
+  if (document.visibilityState !== 'visible') {
+    hiddenSince = Date.now();
+    if (session) {
+      document.body.classList.add('covered');
+      hiddenTimer = setTimeout(lockIfIdle, LOCK_AFTER_MINUTES * 60000);
+    }
+    return;
+  }
+  // The phone stops timers in the background, so the time is checked here as well.
+  if (session && !busy && hiddenSince && Date.now() - hiddenSince >= LOCK_AFTER_MINUTES * 60000) { lockNow(); return; }
+  document.body.classList.remove('covered');
+  if (locked || !state.today) return;
   const changed = await refreshEntries().catch(() => false);
   if (editor || overlay.classList.contains('open')) return;
+  await loadDrafts().catch(() => {});
+  if (editor) return;
   if (changed || state.today !== dayKey(new Date())) render();
 });
 
@@ -1226,15 +1632,24 @@ document.addEventListener('visibilitychange', async () => {
 // Start
 // ---------------------------------------------------------------------
 
+async function openJournal() {
+  if (session && !(await DB.vault()).converted) await encryptStored(); // was interrupted
+  await moveOldDrafts();
+  await loadEntries();
+  await loadDrafts();
+  locked = false;
+  document.body.classList.remove('locked');
+  render();
+}
+
 (async function start() {
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
   try {
-    await loadEntries();
+    locked = !!(await DB.vault());
+    if (locked) renderLock();
+    else await openJournal();
   } catch (e) {
     view.innerHTML = `<div class="empty"><div class="empty-icon">⚠️</div>
       <b>The journal could not be opened</b><p class="muted">${esc(e && e.message ? e.message : e)}</p></div>`;
-    return;
   }
-  moveOldDraft();
-  render();
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 })();
