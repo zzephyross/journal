@@ -202,17 +202,6 @@ const DB = (() => {
     },
     del: (store, id) => write([store], tx => tx.objectStore(store).delete(id)),
     async keys(store) { return (await read([store], tx => tx.objectStore(store).getAllKeys()))[0]; },
-    // Entries and photos from exactly the same moment (for backups).
-    async snapshot() {
-      const [e, p] = await read(['entries', 'photos'], tx =>
-        [tx.objectStore('entries').getAll(), tx.objectStore('photos').getAll()]);
-      const openAll = async (store, recs) => {
-        const done = await Promise.allSettled(recs.map(r => unseal(store, r)));
-        return done.filter(d => d.status === 'fulfilled').map(d => d.value);
-      };
-      const entryList = await openAll('entries', e);
-      return { entries: entryList, photos: await openAll('photos', p), failed: e.length - entryList.length };
-    },
     // Write everything or nothing (for restoring).
     async putAll(entryList, photoList) {
       const p = await Promise.all(photoList.map(x => seal('photos', x)));
@@ -261,7 +250,7 @@ async function openVault(vault, password) {
 // interrupted at any time and carries on at the next unlock. Returns how many are left.
 async function encryptStored(progress = () => {}) {
   const todo = [];
-  for (const store of ['entries', 'drafts', 'photos']) for (const id of await DB.keys(store)) todo.push([store, id]);
+  for (const store of ['entries', 'drafts', 'meta', 'photos']) for (const id of await DB.keys(store)) todo.push([store, id]);
   let left = 0, n = 0;
   for (const [store, id] of todo) {
     try {
@@ -1061,6 +1050,9 @@ async function renderSettings() {
   const photoCount = refs.filter(p => stored.has(p)).length;
   const missing = refs.length - photoCount;
   const changed = changedSinceBackup();
+  const record = await backupRecord();
+  const inBackup = new Set(record.packs.flatMap(p => p.photos));
+  const newPhotos = new Set(refs.filter(p => stored.has(p) && !inBackup.has(p))).size;
   const words = entries.reduce((n, e) => n + wordCount(e.title + ' ' + e.text), 0);
   const last = storageGet(LAST_BACKUP_KEY);
   const persisted = navigator.storage && navigator.storage.persisted ? await navigator.storage.persisted().catch(() => false) : false;
@@ -1078,15 +1070,18 @@ async function renderSettings() {
 
     <div class="section-head">Backup</div>
     <div class="card">
-      <button class="row action" data-action="backup">⬆︎ Save a backup file</button>
-      <label class="row action">⬇︎ Restore from a backup file<input type="file" id="restore-file" accept=".json,application/json" hidden></label>
+      <button class="row action" data-action="backup">⬆︎ Save a backup</button>
+      <label class="row action">⬇︎ Restore from backup files<input type="file" id="restore-file" multiple hidden></label>
+      ${record.packs.length ? '<button class="row action" data-action="backupAll">↻ Save all photos again</button>' : ''}
     </div>
     <p class="section-foot">${last
       ? `Last backup: ${fmtLong(last)}, ${fmtTime(last)}. ${changed ? `${plural(changed, 'entry has', 'entries have')} been added or edited since.` : 'Nothing was added or edited since.'}`
       : 'You have not saved a backup on this device yet.'}<br>
-      Keep the file somewhere other than this device, and check that it arrived. ${session
-      ? 'The file is locked with your journal password. Older files keep the password they were saved with, or none.'
-      : 'Without a password, anyone who gets the file can read it.'}
+      ${newPhotos ? `${plural(newPhotos, 'photo is', 'photos are')} not in a backup yet.<br>` : ''}
+      A backup has one text file with all entries, and photo files with only the photos that are new.
+      <b>Keep all photo files:</b> each one has different photos. Of the text files, the newest is enough.
+      Store them outside this device, and check that they arrived. ${session
+      ? 'They are locked with your journal password.' : 'Without a password, anyone who gets the files can read them.'}
       Restoring never removes entries, and the newer version of an entry is kept.</p>
 
     <div class="section-head">Protection</div>
@@ -1106,9 +1101,9 @@ async function renderSettings() {
       Protected from automatic clean-up by the browser: ${persisted ? 'yes' : 'no'}.</p>`;
 
   $('#restore-file').addEventListener('change', ev => {
-    const f = ev.target.files[0];
+    const files = [...ev.target.files];
     ev.target.value = '';
-    if (f) whileBusy(restoreBackup)(f);
+    if (files.length) whileBusy(restoreFiles)(files);
   });
 }
 
@@ -1122,17 +1117,7 @@ const blobToDataURL = blob => new Promise((resolve, reject) => {
 const bufToB64 = async buf => (await blobToDataURL(new Blob([buf]))).split(',')[1];
 const b64ToBuf = async b64 => (await fetch('data:application/octet-stream;base64,' + b64)).arrayBuffer();
 
-// The file holds everything except the password: how the key is made, and the locked text.
-async function lockText(text, key, salt, rounds) {
-  const iv = randomBytes(12);
-  const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, bytes(text));
-  return { cipher: 'AES-256-GCM', kdf: 'PBKDF2-SHA256', rounds,
-    salt: await bufToB64(salt), iv: await bufToB64(iv), data: await bufToB64(data) };
-}
-async function encryptText(text, password) {
-  const salt = randomBytes(16);
-  return lockText(text, await deriveKey(normalPassword(password), salt, PBKDF2_ROUNDS), salt, PBKDF2_ROUNDS);
-}
+// Backups made before version 6: a single text file with everything in it.
 async function unlockText(obj, key) {
   const iv = new Uint8Array(await b64ToBuf(obj.iv));
   return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, await b64ToBuf(obj.data)));
@@ -1166,7 +1151,7 @@ function askBackupPassword() {
   return new Promise(resolve => {
     openSheet(`<form id="pw-form">
       <h3>Save a backup</h3>
-      <p>Choose a password for this file. Without it nobody – not even you – can open the file,
+      <p>Choose a password for this backup. Without it nobody – not even you – can open the files,
         so write it down somewhere safe.</p>
       <input type="password" id="pw1" placeholder="Password" autocomplete="new-password">
       <input type="password" id="pw2" placeholder="Repeat password" autocomplete="new-password">
@@ -1184,16 +1169,16 @@ function askBackupPassword() {
       resolve(a);
     };
     $('#pw-open').onclick = () => {
-      if (confirm('Anyone who gets this file can read your journal. Save it without a password?')) resolve('');
+      if (confirm('Anyone who gets these files can read your journal. Save it without a password?')) resolve('');
     };
   });
 }
 
-function askRestorePassword() {
+function askRestorePassword(name) {
   return new Promise(resolve => {
     openSheet(`<form id="pw-form">
       <h3>This backup is locked</h3>
-      <p>Enter the password you chose when you saved it.</p>
+      <p>Enter the password you chose when you saved it.${name ? `<br>${esc(name)}` : ''}</p>
       <input type="password" id="pw1" placeholder="Password" autocomplete="current-password">
       <button class="primary" type="submit">Unlock</button>
       <button class="secondary" type="button" id="pw-cancel">Cancel</button>
@@ -1211,7 +1196,65 @@ const whileBusy = fn => async (...args) => {
   try { return await fn(...args); } finally { busy--; }
 };
 
-async function createBackup() {
+// What is already in a backup: one item per photo file, with its key and the photos in it.
+// The key is repeated in every text file, so old photo files still open after a password change.
+async function backupRecord() {
+  const r = await DB.get('meta', 'backup').catch(() => null); // unreadable: all photos are saved again
+  return { id: 'backup', packs: r && Array.isArray(r.packs) ? r.packs : [] };
+}
+
+// Backup files (version 6 and later), all numbers are 32 bit:
+//   "JRNLBAK2" | length + header (JSON) | then for each part: length, iv (12 bytes), data
+// Every file has its own random key, which is stored in the header locked with the password.
+// Each part is tied to the header and its position, so missing or swapped parts are noticed.
+const MAGIC = bytes('JRNLBAK2');
+const PACK_SIZE = 40e6;
+const MAX_HEADER = 10000;
+function number32(n) {
+  const b = new Uint8Array(4);
+  new DataView(b.buffer).setUint32(0, n);
+  return b;
+}
+function partLabel(head, index) {
+  const b = new Uint8Array(head.length + 4);
+  b.set(head);
+  b.set(number32(index), head.length);
+  return b;
+}
+
+// What a new backup is locked with: the journal password, a password just for this backup, or nothing.
+async function backupLock(password) {
+  if (session) return { key: session.passKey, salt: session.salt, rounds: session.rounds };
+  if (!password) return null;
+  const salt = randomBytes(16);
+  return { key: await deriveKey(normalPassword(password), salt, PBKDF2_ROUNDS), salt, rounds: PBKDF2_ROUNDS };
+}
+
+async function writeBackupFile(kind, name, lock, exported, parts) {
+  const id = newId();
+  const raw = lock && randomBytes(32);
+  const key = lock && await importKey(raw);
+  const header = { app: APP_ID, format: 2, kind, file: id, exported, parts: parts.length };
+  if (lock) {
+    const iv = randomBytes(12);
+    const wrapped = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: label('backup', id) }, lock.key, raw);
+    header.lock = { cipher: 'AES-256-GCM', kdf: 'PBKDF2-SHA256', rounds: lock.rounds,
+      salt: await bufToB64(lock.salt), iv: await bufToB64(iv), key: await bufToB64(wrapped) };
+  }
+  const head = bytes(JSON.stringify(header));
+  const out = [MAGIC, number32(head.length), head];
+  for (let i = 0; i < parts.length; i++) {
+    const plain = parts[i] instanceof Blob ? await parts[i].arrayBuffer() : parts[i];
+    const iv = lock ? randomBytes(12) : new Uint8Array(12);
+    const data = lock ? await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: partLabel(head, i) }, key, plain) : plain;
+    out.push(number32(data.byteLength), iv, data);
+  }
+  return { id, name, key: raw ? await bufToB64(raw) : null, file: new File(out, name, { type: 'application/octet-stream' }) };
+}
+
+const sizeText = n => (n > 1e6 ? (n / 1e6).toFixed(1) + ' MB' : Math.ceil(n / 1e3) + ' KB');
+
+async function createBackup(all) {
   if (!(await DB.keys('entries')).length) { toast('There is nothing to back up yet'); return; }
   if (session) {
     const vault = await DB.vault(); // the password may have been changed in another window
@@ -1219,77 +1262,310 @@ async function createBackup() {
   }
   const password = session ? null : await askBackupPassword();
   if (!session && password === null) return;
-  const isLocked = !!(session || password);
-  openSheet(`<h3>Preparing backup…</h3><p>Packing your entries and photos.</p>`);
-  let file, count, missing, failed;
-  const takenAt = new Date().toISOString();
+  openSheet(`<h3>Preparing backup…</h3><p>Reading your entries.</p>`);
   try {
+    const now = new Date();
+    const lock = await backupLock(password);
     // Always read what is really stored, not what this screen happens to show.
-    const snap = await DB.snapshot();
-    const all = snap.entries.map(normalize);
-    const used = new Set(all.flatMap(e => e.photos));
-    const photos = snap.photos.filter(p => used.has(p.id));
-    count = all.length;
-    failed = snap.failed;
-    missing = used.size - photos.length;
-    const payload = {
-      entries: all,
-      photos: await Promise.all(photos.map(async p => ({ id: p.id, data: await blobToDataURL(p.blob) }))),
-    };
-    const head = { app: APP_ID, format: 1, exported: takenAt };
-    const text = JSON.stringify(payload);
-    const content = isLocked
-      ? { ...head, encrypted: true, ...(session ? await lockText(text, session.passKey, session.salt, session.rounds) : await encryptText(text, password)) }
-      : { ...head, encrypted: false, ...payload };
-    const name = `journal-backup-${dayKey(new Date())}${isLocked ? '-locked' : ''}.json`;
-    file = new File([JSON.stringify(content)], name, { type: 'application/json' });
-  } catch (e) {
-    closeSheet();
-    alert('The backup could not be created: ' + (e && e.message ? e.message : e));
-    return;
-  }
-  // iPhone only allows sharing right after a tap, so ask for one more tap.
-  const size = file.size > 1e6 ? (file.size / 1e6).toFixed(1) + ' MB' : Math.ceil(file.size / 1e3) + ' KB';
-  const drafts = listDrafts().length;
-  openSheet(`<h3>${missing || failed ? 'Backup ready, but not complete' : 'Backup ready'}</h3>
-    <p>${plural(count, 'entry', 'entries')} · ${size} · ${session ? 'locked with your journal password' : isLocked ? 'locked with your password' : 'not locked'}<br>${esc(file.name)}</p>
-    ${missing ? `<p>⚠️ ${plural(missing, 'photo is', 'photos are')} missing on this device and not in this file. Keep your older backups.</p>` : ''}
-    ${failed ? `<p>⚠️ ${plural(failed, 'entry', 'entries')} could not be opened and ${failed === 1 ? 'is' : 'are'} not in this file. Keep your older backups.</p>` : ''}
-    ${drafts ? `<p>${plural(drafts, 'unsaved draft is', 'unsaved drafts are')} not included.</p>` : ''}
-    <p>Save it in a private place outside this device, for example Proton Drive.</p>
-    <button class="primary" id="share-btn">Save backup file</button>
-    <button class="secondary" id="share-cancel">Cancel</button>`);
-  $('#share-cancel').onclick = closeSheet;
-  $('#share-btn').onclick = async () => {
-    const how = await saveFile(file);
-    if (how) {
-      storageSet(LAST_BACKUP_KEY, takenAt);
-      closeSheet();
-      toast(how === 'shared' ? 'File handed over. Please check that it arrived.' : 'Download started. Please check that it arrived.');
-      await refreshEntries();
-      render();
-    }
-  };
+    const { list, failed } = await DB.all('entries');
+    const record = all === true ? { id: 'backup', packs: [] } : await backupRecord();
+    const saved = new Set(record.packs.flatMap(p => p.photos));
+    const stored = new Set(await DB.keys('photos'));
+    const entryList = list.map(normalize);
+    const used = [...new Set(entryList.flatMap(e => e.photos))];
+    const todo = used.filter(p => stored.has(p) && !saved.has(p));
+    await backupStep({
+      lock, record, todo, failed, entryList, takenAt: now.toISOString(), total: todo.length, number: 0,
+      stamp: `${dayKey(now)}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`,
+      missing: used.filter(p => !stored.has(p) && !saved.has(p)).length,
+    });
+  } catch (e) { backupFailed(e); }
+}
+function backupFailed(e) {
+  closeSheet();
+  alert('The backup could not be created: ' + (e && e.message ? e.message : e));
 }
 
-async function saveFile(file) {
-  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+// One step: a photo file, if photos are left, and at the very end the text file.
+// A finished photo file is remembered, so an interrupted backup carries on from there.
+async function backupStep(job) {
+  const done = job.total - job.todo.length;
+  openSheet(`<h3>Preparing backup…</h3><p>${job.total ? `${done} of ${plural(job.total, 'new photo', 'new photos')} saved. ` : ''}Please keep the app open.</p>`);
+  const photos = [];
+  let size = 0, pack = null;
+  while (job.todo.length && size < PACK_SIZE) {
+    const id = job.todo.shift();
+    const p = await DB.get('photos', id).catch(() => null);
+    if (!p) { job.missing++; continue; }
+    photos.push(p);
+    size += p.blob.size;
+  }
+  if (photos.length) {
+    job.number++;
+    const index = bytes(JSON.stringify(photos.map(p => ({ id: p.id, type: p.blob.type }))));
+    const made = await writeBackupFile('photos', `journal-photos-${job.stamp}-${job.number}.journal`, job.lock, job.takenAt,
+      [index, ...photos.map(p => p.blob)]);
+    pack = { file: made.file, info: { file: made.id, name: made.name, key: made.key, photos: photos.map(p => p.id) } };
+  }
+  const last = !job.todo.length;
+  const files = pack ? [pack.file] : [];
+  const packs = pack ? [...job.record.packs, pack.info] : job.record.packs;
+  if (last) {
+    const text = await writeBackupFile('text', `journal-text-${job.stamp}.journal`, job.lock, job.takenAt,
+      [bytes(JSON.stringify({ entries: job.entryList, packs }))]);
+    files.push(text.file);
+  }
+
+  // iPhone only allows sharing right after a tap, so ask for one more tap.
+  const unsaved = last ? listDrafts().length : 0;
+  openSheet(`<h3>${!last ? `Photo file ${job.number} is ready` : job.missing || job.failed ? 'Backup ready, but not complete' : 'Backup ready'}</h3>
+    <p>${last ? `${plural(job.entryList.length, 'entry', 'entries')}${photos.length ? ' and ' : ''}` : ''}${photos.length ? plural(photos.length, 'photo', 'photos') : ''}
+      · ${plural(files.length, 'file', 'files')} · ${sizeText(files.reduce((n, f) => n + f.size, 0))}
+      · ${session ? 'locked with your journal password' : job.lock ? 'locked with your password' : 'not locked'}</p>
+    ${last ? '' : `<p>${plural(job.todo.length, 'more photo follows', 'more photos follow')}. You can stop at any time and continue later.</p>`}
+    ${last && job.missing ? `<p>⚠️ ${plural(job.missing, 'photo is', 'photos are')} missing on this device and not in this backup. Keep your older backups.</p>` : ''}
+    ${last && job.failed ? `<p>⚠️ ${plural(job.failed, 'entry', 'entries')} could not be opened and ${job.failed === 1 ? 'is' : 'are'} not in this backup. Keep your older backups.</p>` : ''}
+    ${unsaved ? `<p>${plural(unsaved, 'unsaved draft is', 'unsaved drafts are')} not included.</p>` : ''}
+    <p>Save everything in one private folder outside this device, for example in Proton Drive.
+      ${packs.length ? '<b>Keep the older photo files</b>, each one has different photos.' : ''}</p>
+    <button class="primary" id="share-btn">${files.length > 1 ? 'Save backup files' : 'Save backup file'}</button>
+    <button class="secondary" id="share-cancel">${last ? 'Cancel' : 'Continue later'}</button>`);
+  $('#share-cancel').onclick = closeSheet;
+  $('#share-btn').onclick = whileBusy(async () => {
+    const button = $('#share-btn');
+    if (button.disabled) return;
+    button.disabled = true;
+    const how = await saveFiles(files);
+    if (!how) { button.disabled = false; return; }
+    try {
+      if (pack) {
+        job.record.packs = packs;
+        await DB.put('meta', job.record);
+      }
+      if (!last) { await backupStep(job); return; }
+    } catch (e) { backupFailed(e); return; }
+    storageSet(LAST_BACKUP_KEY, job.takenAt);
+    closeSheet();
+    toast(how === 'shared' ? 'Files handed over. Please check that they arrived.' : 'Download started. Please check that it arrived.');
+    await refreshEntries();
+    render();
+  });
+}
+
+async function saveFiles(files) {
+  if (navigator.canShare && navigator.canShare({ files })) {
     try {
       // No title: iOS would save it as an extra "Text.txt" file.
-      await navigator.share({ files: [file] });
+      await navigator.share({ files });
       return 'shared';
     } catch (e) {
       if (e.name === 'AbortError') return false;
     }
   }
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(file);
-  a.download = file.name;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  for (const file of files) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(file);
+    a.download = file.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    await new Promise(r => setTimeout(r, 400)); // browsers drop downloads that start at the same time
+  }
   return 'downloaded';
+}
+
+// ---- Restoring
+
+async function restoreFiles(files) {
+  const packs = [];
+  for (const f of files) {
+    const start = new Uint8Array(await f.slice(0, MAGIC.length).arrayBuffer());
+    if (start.length === MAGIC.length && start.every((b, i) => b === MAGIC[i])) packs.push(f);
+    else await restoreBackup(f);
+  }
+  if (packs.length) await restorePacks(packs);
+}
+
+// Reads a backup file part by part, so large files do not fill the memory.
+async function openBackupFile(file) {
+  const number = async at => new DataView(await file.slice(at, at + 4).arrayBuffer()).getUint32(0);
+  const size = await number(MAGIC.length);
+  if (size > MAX_HEADER) throw new Error('damaged');
+  let pos = MAGIC.length + 4, index = 0;
+  const head = new Uint8Array(await file.slice(pos, pos + size).arrayBuffer());
+  const header = JSON.parse(new TextDecoder().decode(head));
+  if (header.app !== APP_ID || header.format !== 2 || typeof header.file !== 'string' || !Number.isInteger(header.parts)) {
+    throw new Error('unknown format');
+  }
+  pos += size;
+  return {
+    name: file.name, header, key: null,
+    async next(skip) {
+      if (index >= header.parts) throw new Error('damaged');
+      const length = await number(pos);
+      const from = pos + 16;
+      if (from + length > file.size) throw new Error('damaged');
+      const iv = new Uint8Array(await file.slice(pos + 4, from).arrayBuffer());
+      pos = from + length;
+      const aad = partLabel(head, index++);
+      if (skip) return null;
+      const data = await file.slice(from, pos).arrayBuffer();
+      return header.lock ? crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad }, this.key, data) : data;
+    },
+  };
+}
+
+// Finds the key of a file: from the text file, with the journal password, or by asking.
+// Returns false if the question was cancelled.
+async function findKey(reader, known, passwords) {
+  const { lock, file } = reader.header;
+  if (!lock) return true;
+  if (known.has(file)) { reader.key = await importKey(await b64ToBuf(known.get(file))); return true; }
+  const salt = new Uint8Array(await b64ToBuf(lock.salt));
+  const iv = new Uint8Array(await b64ToBuf(lock.iv));
+  const wrapped = await b64ToBuf(lock.key);
+  const attempt = async passKey => {
+    try {
+      reader.key = await importKey(await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: label('backup', file) }, passKey, wrapped));
+      return true;
+    } catch (e) { return false; }
+  };
+  if (session && String(salt) === String(session.salt) && lock.rounds === session.rounds && await attempt(session.passKey)) return true;
+  const withPassword = async p => {
+    const id = `${lock.salt}|${lock.rounds}|${p}`;
+    if (!passwords.has(id)) passwords.set(id, await deriveKey(p, salt, lock.rounds));
+    return attempt(passwords.get(id));
+  };
+  for (const p of passwords.typed) if (await withPassword(p)) return true;
+  for (;;) {
+    const typed = await askRestorePassword(reader.name);
+    if (typed === null) return false;
+    openSheet('<h3>Unlocking…</h3>');
+    const p = normalPassword(typed);
+    if (await withPassword(p)) { passwords.typed.push(p); return true; }
+    alert('This password does not open the file. Please try again.');
+  }
+}
+
+async function restorePacks(files) {
+  const stop = text => { closeSheet(); alert(text); };
+  openSheet('<h3>Opening backup…</h3>');
+  const readers = [];
+  for (const f of files) {
+    try { readers.push(await openBackupFile(f)); } catch (e) {
+      stop(`“${f.name}” is damaged or was made by a newer version of Journal. Nothing was restored.`);
+      return;
+    }
+  }
+  const before = (await backupRecord()).packs;
+  // Keys of photo files: those this device already knows, and later those from the text file.
+  const known = new Map(before.filter(p => p.key).map(p => [p.file, p.key]));
+  const passwords = new Map();  // opened passwords, so each one is asked for only once
+  passwords.typed = [];
+  const infos = [];             // photo files that belong to this backup
+  const incoming = new Map();
+
+  const texts = readers.filter(r => r.header.kind === 'text');
+  for (const r of texts) {
+    if (!(await findKey(r, known, passwords))) { closeSheet(); return; }
+    let data;
+    try { data = JSON.parse(new TextDecoder().decode(await r.next())); } catch (e) { data = null; }
+    const good = data && Array.isArray(data.entries) && Array.isArray(data.packs)
+      && data.entries.every(e => e && typeof e.id === 'string' && !isNaN(new Date(e.date)))
+      && data.packs.every(p => p && typeof p.file === 'string' && typeof p.name === 'string' && Array.isArray(p.photos));
+    if (!good) { stop(`“${r.name}” is damaged or was changed. Nothing was restored.`); return; }
+    for (const e of data.entries.map(normalize)) {
+      const other = incoming.get(e.id);
+      if (!other || new Date(e.updated) > new Date(other.updated)) incoming.set(e.id, e);
+    }
+    for (const p of data.packs) {
+      if (p.key) known.set(p.file, p.key);
+      if (!infos.some(i => i.file === p.file)) infos.push({ file: p.file, name: p.name, key: p.key || null, photos: p.photos.map(String) });
+    }
+  }
+
+  // If an entry exists in both places, the newer version wins.
+  await refreshEntries();
+  const here = new Map(entries.map(e => [e.id, e]));
+  const list = [...incoming.values()];
+  const fresh = list.filter(e => !here.has(e.id));
+  const newer = list.filter(e => here.has(e.id) && new Date(e.updated) > new Date(here.get(e.id).updated));
+  const use = [...fresh, ...newer];
+  for (const e of use) here.set(e.id, e);
+  const have = new Set(await DB.keys('photos'));
+  const wanted = new Set([...here.values()].flatMap(e => e.photos).filter(p => !have.has(p)));
+
+  // Look into the photo files: which of the photos we need are there?
+  const packs = [];
+  const broken = [];
+  const found = new Set();
+  for (const r of wanted.size ? readers.filter(x => x.header.kind === 'photos') : []) {
+    if (!(await findKey(r, known, passwords))) { closeSheet(); return; }
+    try {
+      const index = JSON.parse(new TextDecoder().decode(await r.next()));
+      if (!Array.isArray(index) || index.length !== r.header.parts - 1
+        || !index.every(p => p && typeof p.id === 'string' && /^image\/[a-z0-9.+-]+$/i.test(p.type))) throw new Error('damaged');
+      index.forEach(p => { if (wanted.has(p.id)) found.add(p.id); });
+      packs.push({ reader: r, index });
+    } catch (e) { broken.push(r.name); }
+  }
+  if (!use.length && !found.size) {
+    await rememberPacks(infos);
+    stop(broken.length ? `Damaged photo files: ${broken.join(', ')}`
+      : wanted.size ? `${texts.length ? 'The entries are already on this device. ' : ''}${plural(wanted.size, 'photo is', 'photos are')} still missing here, but not in the chosen files.${whereAre(wanted, [...before, ...infos])}`
+        : 'Everything in this backup is already on this device.');
+    render();
+    return;
+  }
+  closeSheet();
+  const notFound = wanted.size - found.size;
+  if (!confirm((texts.length ? `This backup has ${list.length} entries.\n\nNew: ${fresh.length}\nReplaced here by a newer version: ${newer.length}\nStay as they are: ${list.length - use.length}\n\n` : '')
+    + `Photos to bring back: ${found.size}\n`
+    + (notFound ? `Photos not in the chosen files: ${notFound}. You can add them later.\n` : '')
+    + '\nRestore now? Nothing on this device is removed.')) return;
+
+  const progress = n => openSheet(`<h3>Restoring…</h3><p>${n} of ${plural(found.size, 'photo', 'photos')}. Please keep the app open.</p>`);
+  progress(0);
+  let n = 0;
+  try {
+    // Entries first: if this is interrupted, restoring again only brings the missing photos.
+    await DB.putAll(use, []);
+    await rememberPacks(infos);
+    for (const { reader, index } of packs) {
+      for (const p of index) {
+        const need = wanted.has(p.id);
+        let data;
+        try { data = await reader.next(!need); } catch (e) { broken.push(reader.name); continue; }
+        if (!need) continue;
+        await DB.put('photos', { id: p.id, blob: new Blob([data], { type: p.type }) });
+        wanted.delete(p.id);
+        if (++n % 10 === 0) progress(n);
+      }
+    }
+  } catch (e) {
+    alert(`Restoring stopped: ${e && e.message ? e.message : e}\n\nWhat was restored so far is kept. You can start again with the same files.`);
+  }
+  [...photoURLs.keys()].forEach(forgetPhoto);
+  await loadEntries();
+  askPersist();
+  render();
+  openSheet(`<h3>${wanted.size || broken.length ? 'Restored, but not complete' : 'Backup restored'}</h3>
+    <p>${plural(use.length, 'entry', 'entries')} and ${plural(n, 'photo', 'photos')} restored.</p>
+    ${broken.length ? `<p>⚠️ Damaged photo files: ${esc([...new Set(broken)].join(', '))}</p>` : ''}
+    ${wanted.size ? `<p>⚠️ ${plural(wanted.size, 'photo is', 'photos are')} still missing. You can restore them later.${esc(whereAre(wanted, [...before, ...infos]))}</p>` : ''}
+    <button class="primary" data-action="closeSheet">Done</button>`);
+}
+// Names the photo files that hold the missing photos.
+function whereAre(wanted, infos) {
+  const names = [...new Set(infos.filter(i => i.photos.some(p => wanted.has(p))).map(i => i.name))];
+  return names.length ? ` Look for: ${names.slice(0, 5).join(', ')}${names.length > 5 ? ` and ${names.length - 5} more` : ''}.` : '';
+}
+// Photos in these files do not have to be saved again from this device.
+async function rememberPacks(infos) {
+  const record = await backupRecord();
+  const add = infos.filter(i => (i.key || !session) && !record.packs.some(p => p.file === i.file));
+  if (add.length) await DB.put('meta', { ...record, packs: [...record.packs, ...add] });
 }
 
 async function restoreBackup(file) {
@@ -1484,6 +1760,9 @@ function protectNow() {
       const p = $('#enc-progress');
       if (p) p.textContent = `${n} of ${all} done. Please keep the app open.`;
     });
+    // Photo files without a lock do not count any more: these photos are saved again, locked.
+    const record = await backupRecord();
+    if (record.packs.some(p => !p.key)) await DB.put('meta', { ...record, packs: record.packs.filter(p => p.key) });
     await loadEntries();
     askPersist();
     render();
@@ -1512,7 +1791,8 @@ function passwordDone(title, left) {
   openSheet(`<h3>${title}</h3>
     ${left ? `<p>⚠️ ${plural(left, 'item', 'items')} could not be encrypted yet. The app tries again at the next unlock.</p>` : ''}
     <p>From now on, backups are locked with this password. Please save a new one now.
-      Older backup files do not change: those without a password can still be read by anyone who has them.</p>
+      Older backup files do not change: those without a password can still be read by anyone who has them.
+      Your older locked photo files open together with the new text file.</p>
     <button class="primary" data-action="backup">Save a locked backup</button>
     <button class="secondary" data-action="closeSheet">Later</button>`);
 }
@@ -1523,7 +1803,10 @@ function passwordDone(title, left) {
 
 const actions = {
   back: goBack,
-  backup: whileBusy(createBackup),
+  backup: whileBusy(() => createBackup()),
+  backupAll() {
+    if (confirm('Save all photos again? This is only needed if older photo files were lost.')) whileBusy(createBackup)(true);
+  },
   closeSheet,
   protect,
   protectNow,
