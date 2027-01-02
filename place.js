@@ -128,7 +128,7 @@ async function choosePlace(entryId, photo) {
     <p class="pick-name" id="pick-name" role="status">Loading the map…</p>
     <button type="button" class="secondary" id="pick-here">Use my current location</button>
     ${others ? `<label class="pick-more"><input type="checkbox" id="pick-others"> Also for ${photo
-      ? plural(others, 'other photo', 'other photos') : plural(others, 'photo', 'photos')} without a place</label>` : ''}
+      ? plural(others, 'other one', 'other ones') : countOf(e.photos.filter(p => !placedPhotos(e).includes(p)), e.photoInfo)} without a place</label>` : ''}
     ${photo && e.place ? `<label class="pick-more"><input type="checkbox" id="pick-entry"${e.photos.length === 1 ? ' checked' : ''}> Also for the entry itself</label>` : ''}
     <button type="button" class="primary" id="pick-save" disabled>Save place</button>
     ${old ? '<button type="button" class="keep stop" id="pick-remove">Remove place</button>' : ''}

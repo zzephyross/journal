@@ -111,34 +111,35 @@ const importKey = raw => crypto.subtle.importKey('raw', raw, 'AES-GCM', false, [
 
 // Each record is tied to its place (store and id), so records cannot be swapped unnoticed.
 const label = (store, id) => bytes(`journal:${store}:${id}`);
+const isMedia = store => store === 'photos' || store === 'videos'; // files, not text
 async function seal(store, value, key = session && session.key) {
   if (!key) return value;
-  const plain = store === 'photos' ? await value.blob.arrayBuffer() : bytes(JSON.stringify(value));
+  const plain = isMedia(store) ? await value.blob.arrayBuffer() : bytes(JSON.stringify(value));
   const iv = randomBytes(12);
   const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: label(store, value.id) }, key, plain);
-  return { id: value.id, iv, data, ...(store === 'photos' ? { type: value.blob.type } : {}) };
+  return { id: value.id, iv, data, ...(isMedia(store) ? { type: value.blob.type } : {}) };
 }
 async function unseal(store, rec) {
   if (!rec || !rec.iv) return rec; // not encrypted
   if (!session) throw new Error('The journal is locked.');
   const plain = await crypto.subtle.decrypt(
     { name: 'AES-GCM', iv: rec.iv, additionalData: label(store, rec.id) }, session.key, rec.data);
-  return store === 'photos' ? { id: rec.id, blob: new Blob([plain], { type: rec.type || 'image/jpeg' }) }
+  return isMedia(store) ? { id: rec.id, blob: new Blob([plain], { type: rec.type || 'image/jpeg' }) }
     : JSON.parse(new TextDecoder().decode(plain));
 }
 
 // ---------------------------------------------------------------------
-// Database (IndexedDB): "entries", "photos", "drafts" and "meta" (the vault)
+// Database (IndexedDB): "entries", "photos", "videos" (in pieces), "drafts" and "meta" (the vault)
 // ---------------------------------------------------------------------
 
 const DB = (() => {
   let opening;
   function open() {
     if (!opening) opening = new Promise((resolve, reject) => {
-      const req = indexedDB.open('journal', 2);
+      const req = indexedDB.open('journal', 3);
       req.onupgradeneeded = () => {
         const db = req.result;
-        for (const name of ['entries', 'photos', 'drafts', 'meta']) {
+        for (const name of ['entries', 'photos', 'videos', 'drafts', 'meta']) {
           if (!db.objectStoreNames.contains(name)) db.createObjectStore(name, { keyPath: 'id' });
         }
       };
@@ -196,6 +197,11 @@ const DB = (() => {
       return write([store], tx => tx.objectStore(store).put(rec));
     },
     del: (store, id) => write([store], tx => tx.objectStore(store).delete(id)),
+    // A photo, or a video with its still picture and all pieces.
+    delMedia: id => write(['photos', 'videos'], tx => {
+      tx.objectStore('photos').delete(id);
+      tx.objectStore('videos').delete(IDBKeyRange.bound(id + ':', id + ':\uffff'));
+    }),
     async keys(store) { return (await read([store], tx => tx.objectStore(store).getAllKeys()))[0]; },
     // Write everything or nothing (for restoring).
     async putAll(entryList, photoList) {
@@ -245,7 +251,7 @@ async function openVault(vault, password) {
 // interrupted at any time and carries on at the next unlock. Returns how many are left.
 async function encryptStored(progress = () => {}) {
   const todo = [];
-  for (const store of ['entries', 'drafts', 'meta', 'photos']) for (const id of await DB.keys(store)) todo.push([store, id]);
+  for (const store of ['entries', 'drafts', 'meta', 'photos', 'videos']) for (const id of await DB.keys(store)) todo.push([store, id]);
   let left = 0, n = 0;
   for (const [store, id] of todo) {
     try {
@@ -291,6 +297,8 @@ function cleanPhotoInfo(info, photos) {
     const keep = {};
     if (validPlace(i.lat, i.lon)) { keep.lat = i.lat; keep.lon = i.lon; }
     if (typeof i.taken === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d([+-]\d\d:\d\d)?$/.test(i.taken)) keep.taken = i.taken;
+    const video = cleanVideo(i.video);
+    if (video) keep.video = video;
     if (Object.keys(keep).length) out[p] = keep;
   }
   return out;
@@ -306,8 +314,8 @@ function cleanPlace(p) {
   for (const k of ['name', 'city', 'region', 'country']) if (typeof p[k] === 'string' && p[k]) out[k] = p[k].slice(0, 200);
   return out;
 }
-// Videos are not stored in Journal yet, only which ones belong to the entry.
-function cleanVideos(list) {
+// Videos from Day One that are not in Journal, only which ones belong to the entry.
+function cleanVideoNotes(list) {
   return (Array.isArray(list) ? list : []).filter(v => v && typeof v.file === 'string').map(v => ({
     file: v.file.slice(0, 200), seconds: Number.isFinite(v.seconds) ? v.seconds : 0,
     ...(validPlace(v.lat, v.lon) ? { lat: v.lat, lon: v.lon } : {}),
@@ -327,7 +335,7 @@ function normalize(e) {
     mood: e.mood || null, tags: Array.isArray(e.tags) ? e.tags : [],
     photos, photoInfo: cleanPhotoInfo(e.photoInfo, photos),
     created: e.created || e.date, updated: e.updated || e.date,
-    place: cleanPlace(e.place), videos: cleanVideos(e.videos), origin: cleanOrigin(e.origin),
+    place: cleanPlace(e.place), videos: cleanVideoNotes(e.videos), origin: cleanOrigin(e.origin),
   };
 }
 // Read the entries again in case another window changed them. Tells whether anything is different.
@@ -573,10 +581,10 @@ function changedSinceBackup() {
 async function deleteEntry(id) {
   const e = entries.find(x => x.id === id);
   if (!e || !confirm('Delete this entry? This cannot be undone.')) return;
-  for (const p of e.photos) { await DB.del('photos', p); forgetPhoto(p); }
+  for (const p of e.photos) { await DB.delMedia(p); forgetPhoto(p); }
   await DB.del('entries', id);
   const draft = readDraft(id);
-  if (draft) for (const p of draft.added) { await DB.del('photos', p); forgetPhoto(p); }
+  if (draft) for (const p of draft.added) { await DB.delMedia(p); forgetPhoto(p); }
   storeDraft(id, null);
   entries = entries.filter(x => x.id !== id);
   toast('Entry deleted');
@@ -732,13 +740,16 @@ function addPhotos(ev) {
   const files = [...ev.target.files];
   ev.target.value = '';
   if (!files.length) return;
-  toast(files.length > 1 ? `Adding ${files.length} photos…` : 'Adding photo…');
+  const what = files.every(isVideoFile) ? ['video', 'videos'] : files.some(isVideoFile) ? ['item', 'items'] : ['photo', 'photos'];
+  toast(`Adding ${files.length > 1 ? plural(files.length, ...what) : what[0]}…`);
   const ed = editor;
   // Remember the draft now, so the photos find it even if the editor is left meanwhile.
   readEditor();
   ed.loading++;
+  busy++; // the app does not lock while a video is being stored
   saveDraft(ed);
-  photoWork = photoWork.then(() => storePhotos(ed, files)).finally(() => {
+  photoWork = photoWork.then(() => whileAdding(async () => { await storePhotos(ed, files); await draftWork; })).finally(() => {
+    busy--;
     const live = editor && editor.key === ed.key ? editor : ed;
     ed.loading--;
     if (closedSessions.has(ed.session)) return;
@@ -750,17 +761,26 @@ function addPhotos(ev) {
 // Photos are stored right away and belong to the draft until the entry is saved.
 async function storePhotos(ed, files) {
   let failed = 0;
+  const problems = [];
   for (const f of files) {
     if (closedSessions.has(ed.session)) return;
     const pid = newId();
     let info = null;
     try {
-      info = readPhotoInfo(await f.arrayBuffer());
-      const blob = await shrinkImage(f);
-      if (!blob) throw new Error('empty photo');
-      await DB.put('photos', { id: pid, blob });
-    } catch (e) { failed++; continue; }
-    if (closedSessions.has(ed.session)) { await DB.del('photos', pid); return; }
+      if (isVideoFile(f)) {
+        info = await storeVideo(pid, f, () => closedSessions.has(ed.session));
+        if (!info) return;
+      } else {
+        info = readPhotoInfo(await f.arrayBuffer());
+        const blob = await shrinkImage(f);
+        if (!blob) throw new Error('empty photo');
+        await DB.put('photos', { id: pid, blob });
+      }
+    } catch (e) {
+      if (isVideoFile(f)) problems.push(e && e.message ? e.message : `“${f.name}” could not be added.`); else failed++;
+      continue;
+    }
+    if (closedSessions.has(ed.session)) { await DB.delMedia(pid); return; }
     // The editor may have been left and opened again in the meantime.
     const live = editor && editor.key === ed.key ? editor : ed;
     live.added.add(pid);
@@ -770,6 +790,8 @@ async function storePhotos(ed, files) {
     saveDraft(live);
     if (live === editor) renderEditorPhotos();
   }
+  if (files.some(isVideoFile) && !problems.length) toast('Added');
+  if (problems.length) alert(problems.join('\n\n'));
   if (failed) alert(failed > 1 ? `${failed} photos could not be added.` : 'A photo could not be added.');
 }
 
@@ -806,7 +828,7 @@ async function removePhoto(pid) {
   ed.dirty = true;
   saveDraft(ed);
   renderEditorPhotos();
-  if (wasNew) { await DB.del('photos', pid); forgetPhoto(pid); }
+  if (wasNew) { await DB.delMedia(pid); forgetPhoto(pid); }
 }
 
 async function saveEntry() {
@@ -815,6 +837,7 @@ async function saveEntry() {
   ed.saving = true;
   try {
     // Wait until every chosen photo is ready, so none gets left out.
+    if (ed.loading) toast('Saving as soon as everything is added…');
     let work;
     do { work = photoWork; await work; } while (work !== photoWork);
     if (editor === ed) readEditor();
@@ -848,7 +871,7 @@ async function saveEntry() {
   storeDraft(ed.key, null);
   askPersist();
   // Only now that the entry is safe, clean up the photos that were taken out.
-  for (const pid of ed.removed) { await DB.del('photos', pid).catch(() => {}); forgetPhoto(pid); }
+  for (const pid of ed.removed) { await DB.delMedia(pid).catch(() => {}); forgetPhoto(pid); }
   toast('Saved');
   if (editor !== ed) { if (!editor) render(); return; } // the user already moved on
   editor = null;
@@ -878,7 +901,7 @@ async function cancelEdit() {
   storeDraft(ed.key, null);
   editor = null;
   goBack();
-  for (const pid of ed.added) { await DB.del('photos', pid); forgetPhoto(pid); }
+  for (const pid of ed.added) { await DB.delMedia(pid); forgetPhoto(pid); }
 }
 
 // ---------------------------------------------------------------------
@@ -1021,10 +1044,11 @@ async function writeBackupFile(kind, name, lock, exported, parts) {
   const head = bytes(JSON.stringify(header));
   const out = [MAGIC, number32(head.length), head];
   for (let i = 0; i < parts.length; i++) {
-    const plain = parts[i] instanceof Blob ? await parts[i].arrayBuffer() : parts[i];
+    const part = typeof parts[i] === 'function' ? await parts[i]() : parts[i]; // large ones are read one by one
+    const plain = part instanceof Blob ? await part.arrayBuffer() : part;
     const iv = lock ? randomBytes(12) : new Uint8Array(12);
     const data = lock ? await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: partLabel(head, i) }, key, plain) : plain;
-    out.push(number32(data.byteLength), iv, data);
+    out.push(number32(data.byteLength), iv, new Blob([data])); // the browser may keep it outside the memory
   }
   return { id, name, key: raw ? await bufToB64(raw) : null, file: new File(out, name, { type: 'application/octet-stream' }) };
 }
@@ -1046,15 +1070,17 @@ async function createBackup(all) {
     // Always read what is really stored, not what this screen happens to show.
     const { list, failed } = await DB.all('entries');
     const record = all === true ? { id: 'backup', packs: [] } : await backupRecord();
-    const saved = new Set(record.packs.flatMap(p => p.photos));
-    const stored = new Set(await DB.keys('photos'));
+    const saved = new Set(record.packs.flatMap(packMedia));
+    const stored = await storedMedia();
     const entryList = list.map(normalize);
-    const used = [...new Set(entryList.flatMap(e => e.photos))];
-    const todo = used.filter(p => stored.has(p) && !saved.has(p));
+    const used = [...new Set(entryList.flatMap(mediaOf))];
+    const videoInfo = new Map(entryList.flatMap(e => e.photos.filter(p => videoOf(e, p)).map(p => [p, videoOf(e, p)])));
+    const left = used.filter(p => stored.has(p) && !saved.has(p));
+    const todo = left.filter(p => !isVideoKey(p)), videos = left.filter(isVideoKey).map(p => p.slice(6));
     await backupStep({
-      lock, record, todo, failed, entryList, takenAt: now.toISOString(), total: todo.length, number: 0,
+      lock, record, todo, videos, videoInfo, failed, entryList, takenAt: now.toISOString(), all: left, number: 0,
       stamp: `${dayKey(now)}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`,
-      missing: used.filter(p => !stored.has(p) && !saved.has(p)).length,
+      missing: new Set(used.filter(p => !stored.has(p) && !saved.has(p))),
     });
   } catch (e) { backupFailed(e); }
 }
@@ -1063,17 +1089,19 @@ function backupFailed(e) {
   alert('The backup could not be created: ' + (e && e.message ? e.message : e));
 }
 
-// One step: a photo file, if photos are left, and at the very end the text file.
-// A finished photo file is remembered, so an interrupted backup carries on from there.
+// One step: a photo or video file, if something is left, and at the very end the text file.
+// A finished file is remembered, so an interrupted backup carries on from there.
 async function backupStep(job) {
-  const done = job.total - job.todo.length;
-  openSheet(`<h3>Preparing backup…</h3><p>${job.total ? `${done} of ${plural(job.total, 'new photo', 'new photos')} saved. ` : ''}Please keep the app open.</p>`);
+  const waits = new Set([...job.todo, ...job.videos.flatMap(v => [v, videoKey(v)])]);
+  const done = job.all.filter(k => !waits.has(k) && !job.missing.has(k));
+  openSheet(`<h3>Preparing backup…</h3><p>${job.all.length ? `${done.length ? countMedia(done) : 'None'} of ${countMedia(job.all)} saved. ` : ''}Please keep the app open.</p>`);
   const photos = [];
-  let size = 0, pack = null;
+  const packsNow = [];
+  let size = 0;
   while (job.todo.length && size < PACK_SIZE) {
     const id = job.todo.shift();
     const p = await DB.get('photos', id).catch(() => null);
-    if (!p) { job.missing++; continue; }
+    if (!p) { job.missing.add(id); continue; }
     photos.push(p);
     size += p.blob.size;
   }
@@ -1082,12 +1110,34 @@ async function backupStep(job) {
     const index = bytes(JSON.stringify(photos.map(p => ({ id: p.id, type: p.blob.type }))));
     const made = await writeBackupFile('photos', `journal-photos-${job.stamp}-${job.number}.journal`, job.lock, job.takenAt,
       [index, ...photos.map(p => p.blob)]);
-    pack = { file: made.file, info: { file: made.id, name: made.name, key: made.key, photos: photos.map(p => p.id) } };
+    packsNow.push({ file: made.file, info: { file: made.id, name: made.name, key: made.key, photos: photos.map(p => p.id) } });
+  }
+  // Videos get files of their own. Small ones are handed over together with the photos.
+  const several = canShare([new File(['x'], 'a.journal'), new File(['x'], 'b.journal')]);
+  const videos = [];
+  while (!job.todo.length && job.videos.length && size < PACK_SIZE && (several || !packsNow.length)) {
+    const next = job.videoInfo.get(job.videos[0]);
+    if (size && size + next.size > PACK_SIZE) break;
+    videos.push({ id: job.videos.shift(), ...next });
+    size += next.size;
+  }
+  if (videos.length) {
+    job.number++;
+    const index = bytes(JSON.stringify(videos.map(v => ({ id: v.id, type: v.type, parts: v.parts }))));
+    const made = await writeBackupFile('videos', `journal-videos-${job.stamp}-${job.number}.journal`, job.lock, job.takenAt,
+      [index, ...videos.flatMap(v => Array.from({ length: v.parts }, (_, n) => async () => {
+        const piece = await DB.get('videos', partId(v.id, n, v.parts));
+        if (!piece) throw new Error('a video is not complete');
+        return piece.blob;
+      }))]);
+    packsNow.push({ file: made.file, info: { file: made.id, name: made.name, key: made.key, photos: [], videos: videos.map(v => v.id) } });
   }
   // Browsers may block a second download, so there the text file gets a step of its own.
-  const last = !job.todo.length && (!pack || canShare([pack.file]));
-  const files = pack ? [pack.file] : [];
-  const packs = pack ? [...job.record.packs, pack.info] : job.record.packs;
+  const more = [...job.todo, ...job.videos.flatMap(v => [v, videoKey(v)])];
+  const last = !more.length && (!packsNow.length || several);
+  const files = packsNow.map(p => p.file);
+  const packs = [...job.record.packs, ...packsNow.map(p => p.info)];
+  const inside = packsNow.flatMap(p => packMedia(p.info)).filter(k => !videos.some(v => v.id === k)); // not their still pictures
   if (last) {
     const text = await writeBackupFile('text', `journal-text-${job.stamp}.journal`, job.lock, job.takenAt,
       [bytes(JSON.stringify({ entries: job.entryList, packs }))]);
@@ -1096,17 +1146,17 @@ async function backupStep(job) {
 
   // iPhone only allows sharing right after a tap, so ask for one more tap.
   const unsaved = last ? listDrafts().length : 0;
-  openSheet(`<h3>${!last ? `Photo file ${job.number} is ready` : job.missing || job.failed ? 'Backup ready, but not complete' : 'Backup ready'}</h3>
-    <p>${last ? `${plural(job.entryList.length, 'entry', 'entries')}${photos.length ? ' and ' : ''}` : ''}${photos.length ? plural(photos.length, 'photo', 'photos') : ''}
+  openSheet(`<h3>${!last ? `${files.length > 1 ? 'The first files are' : `File ${job.number} is`} ready` : job.missing.size || job.failed ? 'Backup ready, but not complete' : 'Backup ready'}</h3>
+    <p>${last ? `${plural(job.entryList.length, 'entry', 'entries')}${inside.length ? ', ' : ''}` : ''}${inside.length ? countMedia(inside) : ''}
       · ${plural(files.length, 'file', 'files')} · ${sizeText(files.reduce((n, f) => n + f.size, 0))}
       · ${session ? 'locked with your journal password' : job.lock ? 'locked with your password' : 'not locked'}</p>
-    ${last ? '' : job.todo.length ? `<p>${plural(job.todo.length, 'more photo follows', 'more photos follow')}. You can stop at any time and continue later.</p>`
-      : '<p><b>One more step:</b> the text file with all your entries comes next. Without it, the photos cannot be restored.</p>'}
-    ${last && job.missing ? `<p class="stop">${plural(job.missing, 'photo is', 'photos are')} missing on this device and not in this backup. Keep your older backups.</p>` : ''}
+    ${last ? '' : more.length ? `<p>More to follow: ${countMedia(more)}. You can stop at any time and continue later.</p>`
+      : '<p><b>One more step:</b> the text file with all your entries comes next. Without it, photos and videos cannot be restored.</p>'}
+    ${last && job.missing.size ? `<p class="stop">${areMedia(job.missing)} missing on this device and not in this backup. Keep your older backups.</p>` : ''}
     ${last && job.failed ? `<p class="stop">${plural(job.failed, 'entry', 'entries')} could not be opened and ${job.failed === 1 ? 'is' : 'are'} not in this backup. Keep your older backups.</p>` : ''}
     ${unsaved ? `<p>${plural(unsaved, 'unsaved draft is', 'unsaved drafts are')} not included.</p>` : ''}
     <p>Save everything in one private folder outside this device, for example in Proton Drive.
-      ${packs.length ? '<b>Keep the older photo files</b>, each one has different photos.' : ''}</p>
+      ${packs.length ? '<b>Keep the older photo and video files</b>, each one holds something different.' : ''}</p>
     <button class="primary" id="share-btn">${files.length > 1 ? 'Save backup files' : 'Save backup file'}</button>
     <button class="secondary" id="share-cancel">${last ? 'Cancel' : 'Continue later'}</button>`);
   $('#share-cancel').onclick = closeSheet;
@@ -1117,7 +1167,7 @@ async function backupStep(job) {
     const how = await saveFiles(files);
     if (!how) { button.disabled = false; return; }
     try {
-      if (pack) {
+      if (packsNow.length) {
         job.record.packs = packs;
         await DB.put('meta', job.record);
       }
@@ -1253,7 +1303,8 @@ async function restorePacks(files) {
     try { data = JSON.parse(new TextDecoder().decode(await r.next())); } catch (e) { data = null; }
     const good = data && Array.isArray(data.entries) && Array.isArray(data.packs)
       && data.entries.every(e => e && typeof e.id === 'string' && !isNaN(new Date(e.date)))
-      && data.packs.every(p => p && typeof p.file === 'string' && typeof p.name === 'string' && Array.isArray(p.photos));
+      && data.packs.every(p => p && typeof p.file === 'string' && typeof p.name === 'string' && Array.isArray(p.photos)
+        && (p.videos === undefined || Array.isArray(p.videos)));
     if (!good) { stop(`“${r.name}” is damaged or was changed. Nothing was restored.`); return; }
     for (const e of data.entries.map(normalize)) {
       const other = incoming.get(e.id);
@@ -1261,7 +1312,8 @@ async function restorePacks(files) {
     }
     for (const p of data.packs) {
       if (p.key) known.set(p.file, p.key);
-      if (!infos.some(i => i.file === p.file)) infos.push({ file: p.file, name: p.name, key: p.key || null, photos: p.photos.map(String) });
+      if (!infos.some(i => i.file === p.file)) infos.push({ file: p.file, name: p.name, key: p.key || null, photos: p.photos.map(String),
+        ...(p.videos ? { videos: p.videos.map(String) } : {}) });
     }
   }
 
@@ -1273,33 +1325,36 @@ async function restorePacks(files) {
   const newer = list.filter(e => here.has(e.id) && new Date(e.updated) > new Date(here.get(e.id).updated));
   const use = [...fresh, ...newer];
   for (const e of use) here.set(e.id, e);
-  const have = new Set(await DB.keys('photos'));
-  const wanted = new Set([...here.values()].flatMap(e => e.photos).filter(p => !have.has(p)));
+  const have = await storedMedia();
+  const wanted = new Set([...here.values()].flatMap(mediaOf).filter(p => !have.has(p)));
 
   // Look into the photo files: which of the photos we need are there?
   const packs = [];
   const broken = [];
   const found = new Set();
-  for (const r of wanted.size ? readers.filter(x => x.header.kind === 'photos') : []) {
+  for (const r of wanted.size ? readers.filter(x => x.header.kind === 'photos' || x.header.kind === 'videos') : []) {
     if (!(await findKey(r, known, passwords))) { closeSheet(); return; }
     try {
       const index = JSON.parse(new TextDecoder().decode(await r.next()));
-      if (!Array.isArray(index) || index.length !== r.header.parts - 1
-        || !index.every(p => p && typeof p.id === 'string' && /^image\/[a-z0-9.+-]+$/i.test(p.type))) throw new Error('damaged');
-      index.forEach(p => { if (wanted.has(p.id)) found.add(p.id); });
-      packs.push({ reader: r, index });
+      const film = r.header.kind === 'videos';
+      if (!Array.isArray(index) || !index.every(p => p && typeof p.id === 'string' && (film
+        ? /^video\/[a-z0-9.+-]+$/i.test(p.type) && Number.isInteger(p.parts) && p.parts > 0 : /^image\/[a-z0-9.+-]+$/i.test(p.type)))
+        || index.reduce((n, p) => n + (film ? p.parts : 1), 0) !== r.header.parts - 1) throw new Error('damaged');
+      const items = index.map(p => ({ ...p, film, key: film ? videoKey(p.id) : p.id }));
+      items.forEach(p => { if (wanted.has(p.key)) found.add(p.key); });
+      packs.push({ reader: r, index: items });
     } catch (e) { broken.push(r.name); }
   }
   if (!texts.length && !found.size && !broken.length) {
     const more = wanted.size ? whereAre(wanted, before) : '';
-    stop('You chose only photo files. None of their photos belong to an entry on this device.\n\n'
-      + 'Please also choose the text file that was saved with them. Its name starts with “journal-text”.' + (more && `\n\nPhotos missing here:${more}`));
+    stop('You chose only photo or video files. Nothing in them belongs to an entry on this device.\n\n'
+      + 'Please also choose the text file that was saved with them. Its name starts with “journal-text”.' + (more && `\n\nMissing here:${more}`));
     return;
   }
   if (!use.length && !found.size) {
     await rememberPacks(infos);
-    stop(broken.length ? `Damaged photo files: ${broken.join(', ')}`
-      : wanted.size ? `${texts.length ? 'The entries are already on this device. ' : ''}${plural(wanted.size, 'photo is', 'photos are')} still missing here, but not in the chosen files.${whereAre(wanted, [...before, ...infos])}`
+    stop(broken.length ? `Damaged files: ${broken.join(', ')}`
+      : wanted.size ? `${texts.length ? 'The entries are already on this device. ' : ''}${areMedia(wanted)} still missing here, but not in the chosen files.${whereAre(wanted, [...before, ...infos])}`
         : 'Everything in this backup is already on this device.');
     render();
     return;
@@ -1307,25 +1362,37 @@ async function restorePacks(files) {
   closeSheet();
   const notFound = wanted.size - found.size;
   if (!confirm((texts.length ? `This backup has ${list.length} entries.\n\nNew: ${fresh.length}\nReplaced here by a newer version: ${newer.length}\nStay as they are: ${list.length - use.length}\n\n` : '')
-    + `Photos to bring back: ${found.size}\n`
-    + (notFound ? `Photos not in the chosen files: ${notFound}. You can add them later.\n` : '')
+    + `To bring back: ${countMedia(found)}\n`
+    + (notFound ? `Not in the chosen files: ${countMedia([...wanted].filter(k => !found.has(k)))}. You can add them later.\n` : '')
     + '\nRestore now? Nothing on this device is removed.')) return;
 
-  const progress = n => openSheet(`<h3>Restoring…</h3><p>${n} of ${plural(found.size, 'photo', 'photos')}. Please keep the app open.</p>`);
+  const progress = n => openSheet(`<h3>Restoring…</h3><p>${n} of ${found.size} done. Please keep the app open.</p>`);
   progress(0);
   let n = 0;
+  const back = new Set();
   try {
-    // Entries first: if this is interrupted, restoring again only brings the missing photos.
+    // Entries first: if this is interrupted, restoring again only brings what is missing.
     await DB.putAll(use, []);
     await rememberPacks(infos);
     for (const { reader, index } of packs) {
       for (const p of index) {
-        const need = wanted.has(p.id);
+        const need = wanted.has(p.key);
+        if (p.film) {
+          let whole = need;
+          for (let i = 0; i < p.parts; i++) {
+            let piece;
+            try { piece = await reader.next(!whole); } catch (e) { broken.push(reader.name); whole = false; continue; }
+            if (whole) await DB.put('videos', { id: partId(p.id, i, p.parts), blob: new Blob([piece], { type: p.type }) });
+          }
+          if (whole) { wanted.delete(p.key); back.add(p.key); progress(++n); }
+          continue;
+        }
         let data;
         try { data = await reader.next(!need); } catch (e) { broken.push(reader.name); continue; }
         if (!need) continue;
         await DB.put('photos', { id: p.id, blob: new Blob([data], { type: p.type }) });
         wanted.delete(p.id);
+        back.add(p.id);
         if (++n % 10 === 0) progress(n);
       }
     }
@@ -1337,14 +1404,14 @@ async function restorePacks(files) {
   askPersist();
   render();
   openSheet(`<h3>${wanted.size || broken.length ? 'Restored, but not complete' : 'Backup restored'}</h3>
-    <p>${plural(use.length, 'entry', 'entries')} and ${plural(n, 'photo', 'photos')} restored.</p>
-    ${broken.length ? `<p class="stop">Damaged photo files: ${esc([...new Set(broken)].join(', '))}</p>` : ''}
-    ${wanted.size ? `<p class="stop">${plural(wanted.size, 'photo is', 'photos are')} still missing. You can restore them later.${esc(whereAre(wanted, [...before, ...infos]))}</p>` : ''}
+    <p>${plural(use.length, 'entry', 'entries')}${back.size ? `, ${countMedia(back)}` : ''} restored.</p>
+    ${broken.length ? `<p class="stop">Damaged files: ${esc([...new Set(broken)].join(', '))}</p>` : ''}
+    ${wanted.size ? `<p class="stop">${areMedia(wanted)} still missing. You can restore them later.${esc(whereAre(wanted, [...before, ...infos]))}</p>` : ''}
     <button class="primary" data-action="closeSheet">Done</button>`);
 }
-// Names the photo files that hold the missing photos.
+// Names the files that hold what is missing.
 function whereAre(wanted, infos) {
-  const names = [...new Set(infos.filter(i => i.photos.some(p => wanted.has(p))).map(i => i.name))];
+  const names = [...new Set(infos.filter(i => packMedia(i).some(p => wanted.has(p))).map(i => i.name))];
   return names.length ? ` Look for: ${names.slice(0, 5).join(', ')}${names.length > 5 ? ` and ${names.length - 5} more` : ''}.` : '';
 }
 // Photos in these files do not have to be saved again from this device.
@@ -1797,7 +1864,7 @@ const actions = {
   back: goBack,
   backup: whileBusy(() => createBackup()),
   backupAll() {
-    if (confirm('Save all photos again? This is only needed if older photo files were lost.')) whileBusy(createBackup)(true);
+    if (confirm('Save all photos and videos again? This is only needed if older photo or video files were lost.')) whileBusy(createBackup)(true);
   },
   closeSheet,
   protect,
@@ -1910,6 +1977,7 @@ async function openJournal() {
   await moveOldDrafts();
   await loadEntries();
   await loadDrafts();
+  cleanVideos().catch(() => {});
   locked = false;
   document.body.classList.remove('locked');
   render();

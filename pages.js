@@ -12,7 +12,7 @@ const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 function nameOf(e) {
   const line = e.title.trim() || e.text.trim().split('\n')[0];
   if (line) return line;
-  if (e.photos.length) return plural(e.photos.length, 'photo', 'photos');
+  if (e.photos.length) return countOf(e.photos, e.photoInfo);
   return e.videos.length ? plural(e.videos.length, 'video', 'videos') : 'Untitled';
 }
 
@@ -137,12 +137,12 @@ function todayNotes(ed) {
   const today = entries.filter(e => dayKey(e.date) === dayKey(new Date()));
   const here = ed.draftKey;
   const open = listDrafts().filter(d => d.key !== here).map(d => {
-    const name = d.title.trim() || d.text.trim().split('\n')[0] || (d.photos.length ? plural(d.photos.length, 'photo', 'photos') : 'No text yet');
+    const name = d.title.trim() || d.text.trim().split('\n')[0] || (d.photos.length ? countOf(d.photos, d.photoInfo) : 'No text yet');
     return `<a class="note" href="${d.key.startsWith('new:') ? '#/draft/' : '#/edit/'}${encodeURIComponent(d.key)}"><span>${esc(name.slice(0, 80))}</span>
       <small>Not saved yet, ${fmt(d.date, { day: 'numeric', month: 'short', year: 'numeric' })}</small></a>`;
   });
   const own = here && hasContent(ed) ? [`<p class="note"><small>Not saved yet${ed.title.trim() ? ': ' + esc(ed.title.trim().slice(0, 60)) : ''}${
-    ed.photos.length ? `, ${plural(ed.photos.length, 'photo', 'photos')}` : ''}</small></p>`] : [];
+    ed.photos.length ? `, ${countOf(ed.photos, ed.photoInfo)}` : ''}</small></p>`] : [];
   return [
     ...today.map(e => `<a class="note" data-action="open" href="#/entry/${encodeURIComponent(e.id)}"><span>${esc(nameOf(e))}</span><small>${fmtTime(e.date)}</small></a>`),
     ...open, ...reminders(), ...own].join('');
@@ -179,8 +179,8 @@ function renderToday(ed, writing) {
       <div class="tools"><button id="ed-extras" data-action="more"></button><button class="strong" data-action="more">More</button></div>
       <input class="title" id="ed-title" placeholder="Title" autocomplete="off" aria-label="Title" value="${esc(ed.title)}">
       <textarea class="page" id="ed-text" aria-label="Text">${esc(ed.text)}</textarea>
-      <input type="file" class="file" id="ed-file" accept="image/*" multiple aria-label="Add photos">
-      <div class="two"><label class="solid" for="ed-file">Add photos</label><button class="plain" data-do="write">Write</button></div>
+      <input type="file" class="file" id="ed-file" accept="image/*,video/*" multiple aria-label="Add photos or videos">
+      <div class="two"><label class="solid" for="ed-file">Add photos or videos</label><button class="plain" data-do="write">Write</button></div>
     </div></section>`;
   const root = $('.today'), line = $('.line', root), bands = [...root.querySelectorAll('.band')];
   $('.years', root).trail = ids;
@@ -293,7 +293,7 @@ function showEditorDetails(ed) {
   const placed = ed.photos.filter(p => ed.photoInfo[p] && 'lat' in ed.photoInfo[p]).length;
   const m = moodOf(ed.mood);
   $('#ed-extras').textContent = [
-    ed.place ? savedPlaceName(ed.place) || 'Place added' : placed ? `${placed === ed.photos.length ? '' : `${placed} of `}${plural(ed.photos.length, 'photo', 'photos')} with a place`
+    ed.place ? savedPlaceName(ed.place) || 'Place added' : placed ? `${placed === ed.photos.length ? countOf(ed.photos, ed.photoInfo) : `${placed} of ${ed.photos.length}`} with a place`
       : ed.photos.length ? 'No place yet' : '',
     m ? m.l : '', parseTags(ed.tags).map(t => '#' + t).join(' ')].filter(Boolean).join(', ');
 }
@@ -304,11 +304,17 @@ function renderEditorPhotos() {
   const x = box.scrollLeft;
   box.classList.toggle('has', editor.photos.length > 0);
   box.innerHTML = editor.photos.map((p, i) =>
-    `<button data-action="viewOwn" data-n="${i}" aria-label="Photo ${i + 1}"><img data-photo="${esc(p)}" alt=""></button>`).join('')
-    + `<label class="add" for="ed-file">${editor.photos.length ? 'Add more' : 'Add photos'}</label>`;
+    `<button data-action="viewOwn" data-n="${i}" aria-label="${videoOf(editor, p) ? 'Video' : 'Photo'} ${i + 1}"><img data-photo="${esc(p)}" alt="">${videoMark(editor, p)}</button>`).join('')
+    + `<label class="add" for="ed-file">${editor.photos.length ? 'Add more' : 'Add photos or videos'}</label>`;
   box.scrollLeft = x;
   showPhotos([...box.querySelectorAll('img')]);
   showEditorDetails(editor);
+}
+
+// Tells a video from a photo, with its length.
+function videoMark(e, id, word = 'Play') {
+  const v = videoOf(e, id);
+  return v ? `<span class="mark">${[word, videoTime(v)].filter(Boolean).join(' ')}</span>` : '';
 }
 
 // A mood is one line, bent down or up.
@@ -323,7 +329,7 @@ function moreSheet() {
   const noPlace = ed.photos.filter(p => ed.added.has(p) && !(ed.photoInfo[p] && 'lat' in ed.photoInfo[p])).length;
   openSheet(`<h3>More</h3>
     <button class="keep" data-action="editorPlace"><span>Place</span><small>${ed.place ? esc(savedPlaceName(ed.place)) || 'Added' : 'Add'}</small></button>
-    ${noPlace ? `<button class="keep" data-action="placeHere"><span>${plural(noPlace, 'new photo has', 'new photos have')} no place</span><small>Use where I am now</small></button>
+    ${noPlace ? `<button class="keep" data-action="placeHere"><span>${ed.photos.some(p => videoOf(ed, p)) ? plural(noPlace, 'new item has', 'new items have') : plural(noPlace, 'new photo has', 'new photos have')} no place</span><small>Use where I am now</small></button>
       <p class="hint">For photos from your library, tap Options in the photo picker and turn on Location.</p>` : ''}
     <h4>Mood</h4><div class="moods">${MOODS.map(m =>
       `<button type="button" data-action="mood" data-mood="${m.v}" aria-pressed="${ed.mood === m.v}">${moodLine(m.v)}${m.l}</button>`).join('')}</div>
@@ -386,7 +392,7 @@ function renderEntry(id, keep = false) {
   box.hidden = false;
   box.innerHTML = `<div class="bar"><button data-action="back">Back</button><b id="count"></b><button data-action="edit" data-id="${esc(e.id)}">Edit</button></div>
     <div class="read scroll">${n ? `<div class="pager" tabindex="0" aria-label="Photos">${e.photos.map((p, i) =>
-      `<button data-action="viewPhoto" data-id="${esc(e.id)}" data-n="${i}" aria-label="Open photo ${i + 1}"><img data-photo="${esc(p)}" alt=""></button>`).join('')}</div>` : ''}
+      `<button data-action="viewPhoto" data-id="${esc(e.id)}" data-n="${i}" aria-label="${videoOf(e, p) ? 'Play video' : 'Open photo'} ${i + 1}"><img data-photo="${esc(p)}" alt="">${videoMark(e, p)}</button>`).join('')}</div>` : ''}
     ${lineHTML('Line between photos and words')}
     <article class="body">
       <div class="when"><span>${fmtLong(e.date)}</span><span>${fmtTime(e.date)}</span></div>
@@ -444,7 +450,7 @@ function videoLine(e) {
   if (!e.videos.length) return '';
   const length = s => `${Math.floor(s / 60)}:${pad(Math.round(s) % 60)}`;
   return `<p class="hint">${plural(e.videos.length, 'video', 'videos')} (${e.videos.map(v => length(v.seconds)).join(', ')}).
-    Videos are not in Journal yet. Please keep your Day One files.</p>`;
+    ${e.videos.length === 1 ? 'It is' : 'They are'} only in your Day One files. Please keep them.</p>`;
 }
 
 const formatPlace = ({ lat, lon }) =>
@@ -465,25 +471,29 @@ let viewer = null; // { ids, entry, at }
 
 // entryId null: the photos of the entry that is being written.
 function openViewer(ids, at, entryId) {
-  const box = $('#viewer');
+  const box = $('#viewer'), e = entryId === null ? editor : entries.find(x => x.id === entryId);
   viewer = { ids, entry: entryId, at };
   box.hidden = false;
   box.innerHTML = `<div class="bar"><button data-action="closeViewer">Close</button><b id="v-count"></b><span></span></div>
-    <div class="pager" tabindex="0" aria-label="Photos">${ids.map(p => `<div><img data-photo="${esc(p)}" alt=""></div>`).join('')}</div>
+    <div class="pager" tabindex="0" aria-label="Photos">${ids.map(p => `<div><img data-photo="${esc(p)}" alt="">${videoOf(e, p)
+      ? `<button class="play" data-action="playVideo" data-id="${esc(p)}">${['Play', videoTime(videoOf(e, p))].filter(Boolean).join(' ')}</button>` : ''}</div>`).join('')}</div>
     <div class="under" id="v-under"></div>`;
   const pager = $('.pager', box);
   pager.scrollLeft = at * pager.clientWidth;
   let shown = -1;
   startPager(pager, ids.length, (exact, i) => {
     if (i === shown) return;
+    if (shown >= 0) stopVideo(); // moved on to another one
     shown = i;
     viewer.at = i;
     $('#v-count').textContent = ids.length > 1 ? `${i + 1} of ${ids.length}` : '';
     showCaption();
   });
   pager.focus({ preventScroll: true });
+  if (videoOf(e, ids[at])) playVideo(ids[at]);
 }
 function closeViewer() {
+  stopVideo();
   viewer = null;
   const box = $('#viewer');
   box.hidden = true;
@@ -684,13 +694,16 @@ function drawFound() {
 
 async function drawSafe() {
   const box = $('#safe');
-  const stored = new Set(await DB.keys('photos'));
-  const refs = entries.flatMap(e => e.photos);
-  const photoCount = refs.filter(p => stored.has(p)).length, missing = refs.length - photoCount;
+  const stored = await storedMedia();
+  const refs = entries.flatMap(mediaOf);
+  const films = new Set(refs.filter(isVideoKey).map(k => k.slice(6)));
+  const have = { photos: 0, videos: 0 }, gone = { photos: 0, videos: 0 };
+  for (const k of refs) if (!films.has(k)) (stored.has(k) ? have : gone)[isVideoKey(k) ? 'videos' : 'photos']++;
+  const amount = kind => have[kind].toLocaleString('en-GB') + (gone[kind] ? ` (${gone[kind]} missing)` : '');
   const changed = changedSinceBackup();
   const record = await backupRecord();
-  const inBackup = new Set(record.packs.flatMap(p => p.photos));
-  const newPhotos = new Set(refs.filter(p => stored.has(p) && !inBackup.has(p))).size;
+  const inBackup = new Set(record.packs.flatMap(packMedia));
+  const fresh = new Set(refs.filter(p => stored.has(p) && !inBackup.has(p)));
   const words = entries.reduce((n, e) => n + wordCount(e.title + ' ' + e.text), 0);
   const last = storageGet(LAST_BACKUP_KEY);
   const persisted = navigator.storage && navigator.storage.persisted ? await navigator.storage.persisted().catch(() => false) : false;
@@ -703,23 +716,24 @@ async function drawSafe() {
     ${row('backup', 'Save a backup', last ? fmt(last, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : 'None yet')}
     <p class="hint">${last ? changed ? `${plural(changed, 'entry was', 'entries were')} added or edited since the last backup.` : 'Nothing was added or edited since the last backup.'
       : 'You have not saved a backup on this device yet.'}
-      ${newPhotos ? `${plural(newPhotos, 'photo is', 'photos are')} not in a backup yet.` : ''}</p>
+      ${fresh.size ? `${areMedia(fresh)} not in a backup yet.` : ''}</p>
     <label class="keep"><span>Restore from backup files</span><input type="file" class="file" id="restore-file" multiple></label>
     ${session ? row('lock', 'Lock now') + row('changePassword', 'Change password') : crypto.subtle ? row('protect', 'Set a password', 'None yet') : ''}
     <label class="keep"><span>Import from Day One</span><input type="file" class="file" id="dayone-file" accept=".zip,application/zip" multiple></label>
-    ${record.packs.length ? row('backupAll', 'Save all photos again') : ''}
+    ${record.packs.length ? row('backupAll', 'Save all photos and videos again') : ''}
 
     <h2>Your journal</h2>
     ${fact('Entries', entries.length.toLocaleString('en-GB'))}
-    ${fact('Photos', photoCount.toLocaleString('en-GB') + (missing ? ` (${missing} missing)` : ''))}
+    ${fact('Photos', amount('photos'))}
+    ${films.size ? fact('Videos', amount('videos')) : ''}
     ${fact('Words', words.toLocaleString('en-GB'))}
     ${first ? fact('Writing since', fmt(first.date, { day: 'numeric', month: 'long', year: 'numeric' })) : ''}
 
     <h2>Good to know</h2>
     <p class="hint">${session
-      ? `Your entries, photos and drafts are stored encrypted on this device and are not sent to any server. The app locks when it is closed, and after ${LOCK_AFTER_MINUTES} minutes in the background. If you forget the password, nobody can open your journal or its locked backups.`
+      ? `Your entries, photos, videos and drafts are stored encrypted on this device and are not sent to any server. The app locks when it is closed, and after ${LOCK_AFTER_MINUTES} minutes in the background. If you forget the password, nobody can open your journal or its locked backups.`
       : 'Your journal is stored on this device, in this app. It is not sent to any server. It is not locked yet: anyone who can use this device unlocked can read it.'}</p>
-    <p class="hint">A backup has one text file with all entries, and photo files with only the photos that are new. <b>Keep all photo files:</b> each one has different photos.
+    <p class="hint">A backup has one text file with all entries, and photo and video files with only what is new. <b>Keep all photo and video files:</b> each one holds something different.
       Of the text files, the newest is enough. Store them outside this device, and check that they arrived. ${session
       ? 'They are locked with your journal password.' : 'Without a password, anyone who gets the files can read them.'}
       Restoring never removes entries, and the newer version of an entry is kept.</p>
@@ -766,6 +780,7 @@ const pageActions = {
   viewPhoto: el => { const e = entries.find(x => x.id === el.dataset.id); if (e) openViewer([...e.photos], Number(el.dataset.n), e.id); },
   viewOwn: el => { if (editor) openViewer([...editor.photos], Number(el.dataset.n), null); },
   closeViewer,
+  playVideo: el => playVideo(el.dataset.id),
   tag(el) {
     state.query = '#' + el.dataset.tag;
     if (location.hash === '#/find') renderFind(); else location.hash = '#/find';
